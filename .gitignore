@@ -1,0 +1,6 @@
+.dev-tools/
+.demo/
+agent/build/
+console/node_modules/
+console/dist/
+*.exe

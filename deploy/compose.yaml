@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: outbound_demo
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo-local-only
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - demo-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d outbound_demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+volumes:
+  demo-postgres:

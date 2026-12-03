@@ -1,0 +1,236 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type ContextFact struct {
+	ID    string       `json:"event_id"`
+	Host  string       `json:"host_id"`
+	Time  time.Time    `json:"ts_utc"`
+	Kind  string       `json:"kind"`
+	PID   uint32       `json:"pid,omitempty"`
+	DNS   *DNSResult   `json:"dns,omitempty"`
+	UDP   *UDPEndpoint `json:"udp,omitempty"`
+	Asset *AssetItem   `json:"asset,omitempty"`
+}
+type DNSResult struct {
+	Name    string   `json:"name"`
+	Type    uint32   `json:"query_type"`
+	Status  uint32   `json:"status"`
+	Answers []string `json:"answers"`
+}
+
+type DNSAssociation struct {
+	Name string    `json:"name"`
+	ID   string    `json:"event_id"`
+	At   time.Time `json:"ts_utc"`
+}
+
+func (d *Decision) attachDNS(matches []DNSAssociation) {
+	d.DNSMatches = matches
+	for _, match := range matches {
+		d.Domains = append(d.Domains, match.Name)
+	}
+}
+
+type UDPEndpoint struct {
+	IP    string `json:"ip"`
+	Port  uint16 `json:"port"`
+	Scope uint32 `json:"scope_id,omitempty"`
+}
+type AssetItem struct {
+	Category string            `json:"category"`
+	Fields   map[string]string `json:"fields"`
+}
+type ContextBatch struct {
+	ID     string        `json:"batch_id"`
+	Schema int           `json:"schema_ver"`
+	Agent  string        `json:"agent_ver"`
+	Events []ContextFact `json:"events"`
+}
+
+var assetFields = map[string]map[string]bool{
+	"process":  {"pid": true, "name": true, "path": true, "start_time": true},
+	"login":    {"user": true, "type": true, "time": true, "tty": true},
+	"device":   {"device_id": true, "description": true, "manufacturer": true},
+	"software": {"name": true, "version": true, "publisher": true, "identifying_number": true},
+}
+
+func (b *ContextBatch) validate() error {
+	if !validID(b.ID) || b.Schema != 3 || strings.TrimSpace(b.Agent) == "" || len(b.Agent) > 40 || len(b.Events) == 0 || len(b.Events) > maxBatchEvents {
+		return errors.New("上下文批次的 ID、版本或条数无效")
+	}
+	for i, e := range b.Events {
+		_, off := e.Time.Zone()
+		valid := validID(e.ID) && validHost(e.Host) && !e.Time.IsZero() && off == 0
+		switch e.Kind {
+		case "dns":
+			valid = valid && e.DNS != nil && e.UDP == nil && e.Asset == nil
+			if valid {
+				d := e.DNS
+				valid = len(d.Name) > 0 && len(d.Name) <= 255 && d.Type > 0 && d.Type <= 65535 && len(d.Answers) <= 128 && !strings.ContainsAny(d.Name, "\x00\r\n")
+				for index, answer := range d.Answers {
+					ip, err := netip.ParseAddr(answer)
+					if err != nil || ip.Zone() != "" {
+						valid = false
+						break
+					}
+					d.Answers[index] = ip.Unmap().String()
+				}
+			}
+		case "udp_endpoint":
+			valid = valid && e.UDP != nil && e.DNS == nil && e.Asset == nil && e.PID != 0
+			if valid {
+				ip, err := netip.ParseAddr(e.UDP.IP)
+				valid = err == nil && ip.Zone() == "" && e.UDP.Port > 0 && (ip.Is6() || e.UDP.Scope == 0)
+			}
+		case "asset":
+			valid = valid && e.Asset != nil && e.DNS == nil && e.UDP == nil
+			if valid {
+				allowed := assetFields[e.Asset.Category]
+				valid = len(e.Asset.Fields) > 0 && allowed != nil
+				for k, v := range e.Asset.Fields {
+					if !allowed[k] || len(v) > 4096 || strings.ContainsRune(v, 0) {
+						valid = false
+					}
+				}
+			}
+		default:
+			valid = false
+		}
+		if !valid {
+			return fmt.Errorf("events[%d] 上下文观测字段无效", i)
+		}
+	}
+	return nil
+}
+
+// Candidate names share the same host, PID and answer address within the five minutes before the connection.
+func dnsCandidates(ctx context.Context, db queries, e Event) ([]DNSAssociation, error) {
+	if e.Source != "live" || e.PID == 0 {
+		return nil, nil
+	}
+	rows, err := db.Query(ctx, `SELECT DISTINCT ON (name) lower(rtrim(payload#>>'{dns,name}', '.')) AS name, event_id, ts_utc
+ FROM context_observations WHERE kind='dns' AND host_id=$1 AND pid=$2
+ AND ts_utc BETWEEN $3::timestamptz - interval '5 minutes' AND $3::timestamptz
+ AND payload#>>'{dns,status}'='0' AND (payload#>'{dns,answers}') ? $4 ORDER BY name, ts_utc DESC, event_id DESC`,
+		e.Host, int64(e.PID), e.Time, netip.MustParseAddr(e.DestinationIP).Unmap().String())
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (DNSAssociation, error) {
+		var match DNSAssociation
+		err := row.Scan(&match.Name, &match.ID, &match.At)
+		match.At = match.At.UTC()
+		return match, err
+	})
+}
+
+func (s Store) ingestContext(ctx context.Context, b ContextBatch) (BatchResult, error) {
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	hash := digest(raw)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(214779)"); err != nil {
+		return BatchResult{}, err
+	}
+	var old string
+	err = tx.QueryRow(ctx, "SELECT content_sha256 FROM ingest_batches WHERE batch_id=$1", b.ID).Scan(&old)
+	if err == nil {
+		if old != hash {
+			return BatchResult{}, errConflict
+		}
+		return BatchResult{Duplicates: len(b.Events)}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return BatchResult{}, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO ingest_batches(batch_id,schema_ver,agent_ver,content_sha256,event_count) VALUES($1,3,$2,$3,$4)`, b.ID, b.Agent, hash, len(b.Events)); err != nil {
+		return BatchResult{}, err
+	}
+	var result BatchResult
+	for _, e := range b.Events {
+		payload, err := json.Marshal(e)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		var same bool
+		err = tx.QueryRow(ctx, `SELECT payload=$2::jsonb FROM context_observations WHERE event_id=$1
+			UNION ALL SELECT false FROM events WHERE event_id=$1`, e.ID, payload).Scan(&same)
+		if err == nil {
+			if !same {
+				return BatchResult{}, errConflict
+			}
+			result.Duplicates++
+			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return BatchResult{}, err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO context_observations(event_id,batch_id,host_id,ts_utc,kind,pid,payload) VALUES($1,$2,$3,$4,$5,$6,$7)`, e.ID, b.ID, e.Host, e.Time, e.Kind, int64(e.PID), payload); err != nil {
+			return BatchResult{}, err
+		}
+		result.Inserted++
+	}
+	return result, tx.Commit(ctx)
+}
+
+func (a API) contextList(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query()
+	kind := p.Get("kind")
+	if kind != "dns" && kind != "udp_endpoint" && kind != "asset" {
+		apiError(w, 400, "请选择 DNS、UDP 端点或资产类型")
+		return
+	}
+	p.Set("pagination", "cursor")
+	f, err := readFilter(p)
+	if err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	f.Status = kind
+	after, err := decodeCursor(p.Get("cursor"), f)
+	if err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	args := []any{kind, f.From, f.To, f.Host}
+	sql := `SELECT payload FROM context_observations WHERE kind=$1 AND ts_utc >= $2 AND ts_utc < $3 AND ($4='' OR host_id=$4)`
+	if after != nil {
+		sql += ` AND (ts_utc,event_id)<($5::timestamptz,$6::text)`
+		args = append(args, after.At, after.ID)
+	}
+	rows, err := a.store.pool.Query(r.Context(), sql+` ORDER BY ts_utc DESC,event_id DESC LIMIT 101`, args...)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	facts, err := pgx.CollectRows(rows, pgx.RowTo[ContextFact])
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	next := ""
+	if len(facts) > 100 {
+		facts = facts[:100]
+		last := facts[99]
+		next = encodeCursor(Record{Event: Event{Time: last.Time, ID: last.ID}}, f)
+	}
+	writeJSON(w, 200, map[string]any{"events": facts, "next_cursor": next})
+}

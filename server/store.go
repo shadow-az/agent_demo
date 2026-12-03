@@ -1,0 +1,300 @@
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed schema.sql
+var schema string
+
+//go:embed migrations/002_event_exports.sql
+var eventExportsSchema string
+
+//go:embed migrations/003_full_tcp.sql
+var fullTCPSchema string
+
+//go:embed migrations/004_artifact_access.sql
+var artifactAccessSchema string
+
+//go:embed migrations/005_context.sql
+var contextSchema string
+
+//go:embed migrations/006_dns_windows.sql
+var dnsWindowsSchema string
+
+var errConflict = errors.New("相同 ID 已存在且内容不同")
+
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+func (s Store) migrate(ctx context.Context) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(214778)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`); err != nil {
+		return err
+	}
+	for index, sql := range []string{schema, eventExportsSchema, fullTCPSchema, artifactAccessSchema, contextSchema, dnsWindowsSchema} {
+		version := index + 1
+		var applied bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&applied); err != nil {
+			return err
+		}
+		if applied {
+			continue
+		}
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			return fmt.Errorf("迁移版本 %d: %w", version, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s Store) ingest(ctx context.Context, batch Batch, rules *RuleSet) (BatchResult, error) {
+	body, err := json.Marshal(batch)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	fingerprint := digest(body)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	// Serialize Demo writes across gateway processes so only one event can be first.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(214779)`); err != nil {
+		return BatchResult{}, err
+	}
+	var previous string
+	err = tx.QueryRow(ctx, `SELECT content_sha256 FROM ingest_batches WHERE batch_id = $1`, batch.ID).Scan(&previous)
+	switch {
+	case err == nil && previous == fingerprint:
+		return BatchResult{Duplicates: len(batch.Events)}, nil
+	case err == nil:
+		return BatchResult{}, fmt.Errorf("%w: batch_id %s", errConflict, batch.ID)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return BatchResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO ingest_batches (batch_id, schema_ver, agent_ver, content_sha256, event_count)
+		VALUES ($1, $2, $3, $4, $5)`, batch.ID, batch.Schema, batch.AgentVersion, fingerprint, len(batch.Events)); err != nil {
+		return BatchResult{}, err
+	}
+	var result BatchResult
+	for _, event := range batch.Events {
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		var same bool
+		err = tx.QueryRow(ctx, `SELECT payload = $2::jsonb FROM events WHERE event_id = $1
+			UNION ALL SELECT false FROM context_observations WHERE event_id = $1`, event.ID, payload).Scan(&same)
+		switch {
+		case err == nil && same:
+			result.Duplicates++
+			continue
+		case err == nil:
+			if batch.Schema == 2 {
+				// Merge compatible observations in either delivery order. Identity, tuple and first timestamp are immutable.
+				tag, err := tx.Exec(ctx, `UPDATE events SET payload=jsonb_set(payload,'{tcp}',(payload->'tcp') || ($2::jsonb->'tcp'))
+					WHERE event_id=$1 AND capture_mode='full' AND payload ? 'tcp'
+					AND payload - 'tcp' = $2::jsonb - 'tcp'
+					AND NOT EXISTS (SELECT FROM jsonb_each(payload->'tcp') a JOIN jsonb_each($2::jsonb->'tcp') b USING(key) WHERE a.value <> b.value)
+					AND COALESCE((COALESCE(payload#>>'{tcp,opened_at}',$2::jsonb#>>'{tcp,opened_at}'))::timestamptz <=
+						(COALESCE(payload#>>'{tcp,closed_at}',$2::jsonb#>>'{tcp,closed_at}'))::timestamptz,true)`, event.ID, payload)
+				if err != nil {
+					return BatchResult{}, err
+				}
+				if tag.RowsAffected() == 1 {
+					result.Duplicates++
+					continue
+				}
+			}
+			return BatchResult{}, fmt.Errorf("%w: event_id %s", errConflict, event.ID)
+		case !errors.Is(err, pgx.ErrNoRows):
+			return BatchResult{}, err
+		}
+
+		destination := netip.MustParseAddr(event.DestinationIP)
+		mode := captureTargeted
+		var addressScope *string
+		assessment := Decision{Status: statusObserved, Hits: []RuleHit{}}
+		if event.CaptureMode == captureFull {
+			mode = captureFull
+			scope := peerScope(destination)
+			addressScope = &scope
+		} else {
+			var seen bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM events WHERE source = $1 AND host_id = $2
+				  AND destination_ip = $3 AND destination_port = $4 AND capture_mode = 'targeted'
+			)`, event.Source, event.Host, destination, int32(event.DestinationPort)).Scan(&seen)
+			if err != nil {
+				return BatchResult{}, err
+			}
+			event.dnsMatches, err = dnsCandidates(ctx, tx, event)
+			if err != nil {
+				return BatchResult{}, err
+			}
+			if _, enabled := rules.Rules["r05"]; enabled {
+				event.dnsRisk, err = assessDNSRisk(ctx, tx, event, rules.doh)
+				if err != nil {
+					return BatchResult{}, err
+				}
+			}
+			assessment = rules.evaluate(event, seen)
+		}
+		decision, err := json.Marshal(assessment)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO events
+			(event_id, host_id, ts_utc, destination_ip, destination_port, source, status, payload, decision,
+			 environment, batch_id, pid, process_path, source_ip, source_port, protocol, capture_mode, peer_scope)
+			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb->>'status', $8, $7, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+			event.ID, event.Host, event.Time, destination, int32(event.DestinationPort), event.Source, decision, payload,
+			environmentDemo, batch.ID, int64(event.PID), event.Process, netip.MustParseAddr(event.SourceIP), int32(event.SourcePort), event.Protocol,
+			mode, addressScope)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		result.Inserted++
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return BatchResult{}, err
+	}
+	return result, nil
+}
+
+type Filter struct {
+	From, To                          *time.Time
+	Host, Source, Status, Environment string
+	CaptureMode, PeerScope            string
+}
+
+const eventFilters = `($1::timestamptz IS NULL OR e.ts_utc >= $1)
+	AND ($2::timestamptz IS NULL OR e.ts_utc < $2)
+	AND ($3 = '' OR e.host_id = $3) AND ($4 = '' OR e.source = $4)
+	AND ($5 = '' OR e.environment = $5)
+	AND e.capture_mode = COALESCE(NULLIF($6, ''), 'targeted')
+	AND ($7 = '' OR e.peer_scope = $7)`
+
+func (s Store) summary(ctx context.Context, filter Filter) (map[string]int64, error) {
+	args := []any{filter.From, filter.To, filter.Host, filter.Source, filter.Environment, filter.CaptureMode, filter.PeerScope}
+	if filter.CaptureMode == captureFull {
+		var observed int64
+		err := s.pool.QueryRow(ctx, `SELECT count(*) FROM events e WHERE `+eventFilters, args...).Scan(&observed)
+		return map[string]int64{statusObserved: observed}, err
+	}
+	var normal, review, alert int64
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status = 'normal'),
+		count(*) FILTER (WHERE status = 'review'), count(*) FILTER (WHERE status = 'alert') FROM events e
+		WHERE `+eventFilters, args...).
+		Scan(&normal, &review, &alert)
+	return map[string]int64{"normal": normal, "review": review, "alert": alert}, err
+}
+
+type queries interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+const recordLineage = `, e.environment, COALESCE(e.peer_scope, ''),
+	CASE WHEN b.batch_id IS NOT NULL THEN jsonb_build_object('batch_id', b.batch_id,
+		'schema_ver', b.schema_ver, 'agent_ver', b.agent_ver, 'received_at', b.received_at) END
+	FROM events e LEFT JOIN ingest_batches b ON b.batch_id = e.batch_id`
+
+const selectRecord = `SELECT e.payload, e.decision` + recordLineage
+
+func listRecords(ctx context.Context, db queries, filter Filter, offset int64, limit *int, after *eventCursor) ([]Record, error) {
+	sql := selectRecord + ` WHERE ` + eventFilters + ` AND ($8 = '' OR e.status = $8)`
+	args := []any{filter.From, filter.To, filter.Host, filter.Source, filter.Environment, filter.CaptureMode, filter.PeerScope, filter.Status, limit, offset}
+	if after != nil {
+		sql += ` AND (e.ts_utc, e.event_id) < ($11::timestamptz, $12::text)`
+		args = append(args, after.At, after.ID)
+	}
+	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $9 OFFSET $10`, args...)
+}
+
+func queryRecords(ctx context.Context, db queries, sql string, args ...any) ([]Record, error) {
+	rows, err := db.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) })
+}
+
+func (s Store) event(ctx context.Context, id string) (Record, error) {
+	record, err := scanRecord(s.pool.QueryRow(ctx, selectRecord+` WHERE e.event_id = $1`, id))
+	if err == nil && record.CaptureMode == captureFull && record.Direction != "inbound" {
+		var matches []DNSAssociation
+		matches, err = dnsCandidates(ctx, s.pool, record.Event)
+		record.attachDNS(matches)
+	}
+	return record, err
+}
+
+func scanRecord(row pgx.Row) (Record, error) {
+	var record Record
+	err := row.Scan(&record.Event, &record.Decision, &record.Environment, &record.PeerScope, &record.Batch)
+	if record.CaptureMode == captureFull {
+		record.Direction = "unknown"
+		if record.TCP != nil {
+			switch record.TCP.OpenKind {
+			case "connect":
+				record.Direction = "outbound"
+			case "accept":
+				record.Direction = "inbound"
+			}
+		}
+	} else if record.Thresholds == (Thresholds{}) {
+		record.Thresholds = Thresholds{Review: 40, Alert: 70}
+	}
+	if record.Batch != nil {
+		record.Batch.ReceivedAt = record.Batch.ReceivedAt.UTC()
+	}
+	return record, err
+}
+
+func (s Store) saveArtifact(ctx context.Context, artifact Artifact) (Artifact, error) {
+	return saveArtifact(ctx, s.pool, artifact)
+}
+
+func saveArtifact(ctx context.Context, db queries, artifact Artifact) (Artifact, error) {
+	row := db.QueryRow(ctx, `INSERT INTO artifacts (id, kind, event_id, filename, sha256, content)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (event_id) WHERE kind = 'evidence' DO NOTHING
+		RETURNING id, filename, sha256`,
+		artifact.ID, artifact.Kind, artifact.EventID, artifact.Filename, artifact.SHA256, artifact.Content)
+	err := row.Scan(&artifact.ID, &artifact.Filename, &artifact.SHA256)
+	if errors.Is(err, pgx.ErrNoRows) && artifact.EventID != nil {
+		err = db.QueryRow(ctx, `SELECT id, filename, sha256, content FROM artifacts WHERE event_id = $1 AND kind = 'evidence'`, *artifact.EventID).
+			Scan(&artifact.ID, &artifact.Filename, &artifact.SHA256, &artifact.Content)
+	}
+	return artifact, err
+}
+
+func (s Store) artifact(ctx context.Context, id, kind string) (Artifact, error) {
+	artifact := Artifact{ID: id, Kind: kind}
+	err := s.pool.QueryRow(ctx, `SELECT filename, sha256, content FROM artifacts WHERE id = $1 AND kind = $2`, id, kind).
+		Scan(&artifact.Filename, &artifact.SHA256, &artifact.Content)
+	return artifact, err
+}

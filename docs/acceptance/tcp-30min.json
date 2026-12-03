@@ -1,0 +1,11 @@
+{
+  "duration_seconds": 1803.1139736,
+  "samples": 910,
+  "sample_p95_ms": 676,
+  "cpu_machine_percent": 0.048488990968215545,
+  "peak_working_set_mib": 19.4765625,
+  "queue_peak_bytes": 430813.0,
+  "etw_status": "0",
+  "etw_lost": "0",
+  "ipv6_real": false
+}
