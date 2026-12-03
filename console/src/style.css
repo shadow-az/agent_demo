@@ -109,8 +109,6 @@ svg { display: block; }
   font-size: 13px;
 }
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 22px; }
-.metrics.full-metrics { grid-template-columns: minmax(0, 260px); }
-.full-metrics .metric { cursor: default; }
 .metric {
   min-width: 0;
   display: flex;
@@ -161,6 +159,25 @@ svg { display: block; }
   font-size: 14px;
 }
 .source-tabs .chosen { border-color: #087a65; color: #08705e; font-weight: 650; }
+.observation-tabs { overflow-x: auto; gap: 24px; }
+.observation-tabs button { white-space: nowrap; padding-top: 15px; padding-bottom: 14px; }
+.observation-tabs button:focus-visible { outline-offset: -3px; }
+.filter-actions { display: flex; gap: 8px; }
+.filter-actions > .el-button { margin: 0; }
+.pid-filter { width: 105px; }
+.observation-keyword { width: min(225px, 100%); }
+.field-guide { padding: 10px 20px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.field-guide summary { cursor: pointer; color: #08705e; font-weight: 600; width: fit-content; }
+.field-guide p { line-height: 1.65; margin-top: 7px; }
+.host-link { padding: 2px 0; color: #08705e; border: 0; background: transparent; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.host-link:hover { text-decoration: underline; }
+.context-value { overflow-wrap: anywhere; }
+.context-primary { font-weight: 650; }
+.context-table tbody tr { cursor: default; }
+.context-attributes { display: grid; gap: 3px; margin: 0; }
+.context-attributes > div { display: flex; align-items: baseline; gap: 7px; }
+.context-attributes dt { color: var(--muted); flex: none; font-size: 12px; }
+.context-attributes dd { margin: 0; overflow-wrap: anywhere; }
 .filters {
   display: flex;
   align-items: end;
@@ -256,10 +273,9 @@ svg { display: block; }
 }
 @media (max-width: 760px) {
   .shell { display: block; }
-  .rail { position: static; height: auto; flex-direction: row; align-items: center; justify-content: space-between; padding: 10px 14px; gap: 10px; }
+  .rail { position: static; height: auto; padding: 10px 14px; gap: 9px; }
   .rail-brand { padding: 0; }
-  .rail nav { display: flex; }
-  .rail nav .rail-report { display: none; }
+  .rail nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; }
   .rail-link { font-size: 12px; padding: 7px; gap: 5px; white-space: nowrap; }
   .rail-link svg { flex-basis: 14px; }
   .rail-footer { display: none; }
@@ -271,6 +287,11 @@ svg { display: block; }
   .metric { padding: 12px; }
   .panel-head, .pagination, .filters { padding-left: 12px; padding-right: 12px; }
   .source-tabs { padding-left: 12px; }
+  .observation-tabs { gap: 15px; }
+  .observation-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .observation-filters > label { width: 100%; min-width: 0; }
+  .observation-filters > .dates, .observation-filters > .filter-actions { grid-column: 1 / -1; }
+  .field-guide { padding-left: 12px; padding-right: 12px; }
   .events-table { display: none; }
   .mobile-events { display: block; }
   .mobile-event {
@@ -286,6 +307,7 @@ svg { display: block; }
     cursor: pointer;
   }
   .mobile-event:hover { background: #f4faf8; }
+  .context-card { cursor: default; }
   .mobile-event-main, .mobile-event-meta { display: flex; align-items: center; gap: 7px; }
   .mobile-event-main { justify-content: space-between; }
   .mobile-event-main strong { font-size: 14px; overflow-wrap: anywhere; }

@@ -14,18 +14,18 @@ type eventCursor struct {
 	Filter string    `json:"f"`
 }
 
-func filterKey(f Filter) string {
+func filterKey(f any) string {
 	encoded, _ := json.Marshal(f)
 	return digest(encoded)
 }
 
-func encodeCursor(last Record, filter Filter) string {
+func encodeCursor(last Record, filter any) string {
 	token := eventCursor{last.Time.UTC().Truncate(time.Microsecond), last.ID, filterKey(filter)}
 	encoded, _ := json.Marshal(token)
 	return base64.RawURLEncoding.EncodeToString(encoded)
 }
 
-func decodeCursor(value string, filter Filter) (*eventCursor, error) {
+func decodeCursor(value string, filter any) (*eventCursor, error) {
 	if value == "" {
 		return nil, nil
 	}

@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   ArrowLeft, ArrowRight, Connection, DataLine, Document, Download, Filter,
   Monitor, Refresh, Search, Warning,
 } from '@element-plus/icons-vue'
+import ContextTable from './ContextTable.vue'
 
 const sources = [
   { value: '', label: '全部来源' },
@@ -27,7 +28,28 @@ const peerScopes = [
   { value: 'private_link_local', label: '私有或链路本地' },
   { value: 'other', label: '其他地址' },
 ]
-const fullView = new URLSearchParams(window.location.search).get('capture_mode') === 'full'
+const observationKinds = [
+  { value: 'tcp', label: 'TCP 连接' },
+  { value: 'dns', label: 'DNS 查询', search: '域名', placeholder: '例如 example.org' },
+  { value: 'udp_endpoint', label: 'UDP 本地端点', search: '本地 IP 或端口', placeholder: '例如 5353 或 127.0.0.1' },
+  { value: 'asset', label: '资产快照', search: '资产关键词', placeholder: '例如软件名、进程名或用户名' },
+]
+const assetCategories = [
+  { value: '', label: '全部类别' },
+  { value: 'process', label: '进程' },
+  { value: 'login', label: '登录' },
+  { value: 'device', label: 'USB 设备' },
+  { value: 'software', label: '软件' },
+]
+const urlParams = new URLSearchParams(window.location.search)
+const fullView = urlParams.get('capture_mode') === 'full'
+const initialKind = observationKinds.find(item => item.value === urlParams.get('tab'))?.value ?? 'tcp'
+const activeKind = ref(initialKind)
+const observation = computed(() => observationKinds.find(item => item.value === activeKind.value))
+const contextView = computed(() => fullView && activeKind.value !== 'tcp')
+const keyword = ref('')
+const pid = ref('')
+const assetCategory = ref('')
 const events = ref([])
 const counts = ref(null)
 const source = ref('')
@@ -40,7 +62,7 @@ const toDate = ref(localParts(today)[0])
 const dateBasis = ref('local')
 const environment = ref('')
 const peerScope = ref('')
-const applied = ref({ host: '', from: fromDate.value, to: toDate.value, dateBasis: 'local' })
+const applied = ref({ host: '', from: fromDate.value, to: toDate.value, dateBasis: 'local', pid: '', keyword: '', category: '' })
 const page = ref(1)
 let pageCursors = ['']
 let nextCursor = ''
@@ -52,51 +74,6 @@ const drawer = ref(false)
 const detail = ref(null)
 const detailBusy = ref(false)
 const detailError = ref('')
-const contextOpen = ref(false)
-const contextKind = ref('dns')
-const contextKinds = [
-  { value: 'dns', label: 'DNS 查询' },
-  { value: 'udp_endpoint', label: 'UDP 本地端点' },
-  { value: 'asset', label: '资产快照' },
-]
-const contextRows = ref([])
-const contextCursor = ref('')
-const contextBusy = ref(false)
-const contextError = ref('')
-let contextRequest
-function selectContextKind(kind) {
-  contextKind.value = kind
-  loadContext()
-}
-async function loadContext(more = false) {
-  contextRequest?.abort()
-  const controller = new AbortController()
-  contextRequest = controller
-  contextError.value = ''
-  contextBusy.value = true
-  if (!more) { contextRows.value = []; contextCursor.value = '' }
-  try {
-    const query = new URLSearchParams({ kind: contextKind.value })
-    for (const [key, value] of queryParams()) {
-      if (['from', 'to', 'host_id'].includes(key)) query.set(key, value)
-    }
-    if (more) query.set('cursor', contextCursor.value)
-    const result = await api('/v1/context?' + query, { signal: controller.signal })
-    if (controller.signal.aborted) return
-    contextRows.value = more ? contextRows.value.concat(result.events) : result.events
-    contextCursor.value = result.next_cursor
-  } catch (error) {
-    if (!controller.signal.aborted) contextError.value = error.message
-  } finally {
-    if (contextRequest === controller) contextBusy.value = false
-  }
-}
-function contextDescription(row) {
-  if (row.dns) return row.dns.name + ' · 类型 ' + row.dns.query_type + ' · 状态 ' + row.dns.status + ' · ' + (row.dns.answers?.join(', ') || '无 IP 答案')
-  if (row.udp) return endpoint(row.udp.ip, row.udp.port, row.udp.scope_id)
-  const category = { process: '进程', login: '登录', device: 'USB 设备', software: '软件' }[row.asset.category]
-  return category + ' · ' + Object.values(row.asset.fields).filter(Boolean).join(' · ')
-}
 const evidence = ref(null)
 const evidenceBusy = ref(false)
 const exportOpen = ref(false)
@@ -146,15 +123,22 @@ function dayBoundary(value, offset, basis) {
 
 function queryParams() {
   const query = new URLSearchParams()
-  query.set('pagination', 'cursor')
-  const { host: hostID, from, to, dateBasis: basis } = applied.value
-  if (fullView) query.set('capture_mode', 'full')
-  if (fullView && peerScope.value) query.set('peer_scope', peerScope.value)
-  if (source.value) query.set('source', source.value)
-  if (environment.value) query.set('environment', environment.value)
+  const { host: hostID, from, to, dateBasis: basis, pid: processId, keyword: term, category } = applied.value
   if (hostID) query.set('host_id', hostID)
   if (from) query.set('from', dayBoundary(from, 0, basis))
   if (to) query.set('to', dayBoundary(to, 1, basis))
+  if (processId) query.set('pid', processId)
+  if (contextView.value) {
+    query.set('kind', activeKind.value)
+    if (term) query.set('q', term)
+    if (category) query.set('asset_category', category)
+  } else {
+    query.set('pagination', 'cursor')
+    if (fullView) query.set('capture_mode', 'full')
+    if (fullView && peerScope.value) query.set('peer_scope', peerScope.value)
+    if (source.value) query.set('source', source.value)
+    if (environment.value) query.set('environment', environment.value)
+  }
   return query
 }
 
@@ -169,14 +153,16 @@ async function refresh(quiet = false) {
     const listQuery = new URLSearchParams(query)
     if (pageCursors[page.value - 1]) listQuery.set('cursor', pageCursors[page.value - 1])
     if (status.value) listQuery.set('status', status.value)
-    const [list, totals] = await Promise.all([
-      api('/v1/events?' + listQuery, { signal: controller.signal }),
-      api('/v1/events/summary?' + query, { signal: controller.signal }),
-    ])
+    const [list, totals] = contextView.value
+      ? [await api('/v1/context?' + listQuery, { signal: controller.signal }), null]
+      : await Promise.all([
+          api('/v1/events?' + listQuery, { signal: controller.signal }),
+          api('/v1/events/summary?' + query, { signal: controller.signal }),
+        ])
     if (controller.signal.aborted) return
-    events.value = list.events
+    events.value = list.events ?? []
     nextCursor = list.next_cursor
-    hasMore.value = list.has_more
+    hasMore.value = list.has_more ?? Boolean(nextCursor)
     counts.value = totals
     lastUpdated.value = new Date()
     problem.value = ''
@@ -195,12 +181,68 @@ async function refresh(quiet = false) {
   }
 }
 
-function applyFilters() {
-  applied.value = { host: host.value.trim(), from: fromDate.value, to: toDate.value, dateBasis: dateBasis.value }
+function refreshFirstPage() {
   page.value = 1
   pageCursors = ['']
   nextCursor = ''
+  hasMore.value = false
+  events.value = []
   refresh()
+}
+
+function applyFilters() {
+  applied.value = {
+    host: host.value.trim(), from: fromDate.value, to: toDate.value, dateBasis: dateBasis.value,
+    pid: pid.value.trim(), keyword: keyword.value.trim(), category: assetCategory.value,
+  }
+  refreshFirstPage()
+}
+
+function selectObservation(kind) {
+  if (activeKind.value === kind) return
+  activeKind.value = kind
+  keyword.value = ''
+  pid.value = ''
+  assetCategory.value = ''
+  problem.value = ''
+  lastUpdated.value = null
+  applied.value = { ...applied.value, pid: '', keyword: '', category: '' }
+  const url = new URL(window.location.href)
+  url.searchParams.set('tab', kind)
+  window.history.replaceState(null, '', url)
+  refreshFirstPage()
+}
+
+function moveTab(event, index) {
+  const count = observationKinds.length
+  const target = {
+    ArrowLeft: (index - 1 + count) % count,
+    ArrowRight: (index + 1) % count,
+    Home: 0,
+    End: count - 1,
+  }[event.key]
+  if (target === undefined) return
+  event.preventDefault()
+  const kind = observationKinds[target].value
+  selectObservation(kind)
+  nextTick(() => document.getElementById('tab-' + kind)?.focus())
+}
+
+function filterToday() {
+  const now = new Date()
+  const day = dateBasis.value === 'utc' ? now.toISOString().slice(0, 10) : localParts(now)[0]
+  fromDate.value = day
+  toDate.value = day
+  applyFilters()
+}
+
+function filterHost(hostID) {
+  host.value = hostID
+  applyFilters()
+}
+
+function shortHost(hostID) {
+  return hostID.length > 20 ? hostID.slice(0, 10) + '…' + hostID.slice(-4) : hostID
 }
 
 function selectSource(value) {
@@ -419,8 +461,8 @@ onUnmounted(() => {
       </div>
       <nav aria-label="主导航">
         <a class="rail-link" :class="{ active: !fullView }" href="/#events" :aria-current="!fullView ? 'page' : undefined"><Connection />连接事件</a>
-        <a class="rail-link" :class="{ active: fullView }" href="/?capture_mode=full#events" :aria-current="fullView ? 'page' : undefined"><Monitor />全机 TCP</a>
-        <button v-if="!fullView" class="rail-link rail-report" type="button" @click="openExport('report')"><Document />季度报告</button>
+        <a class="rail-link" :class="{ active: fullView }" href="/?capture_mode=full#events" :aria-current="fullView ? 'page' : undefined"><Monitor />终端观测</a>
+        <button class="rail-link rail-report" type="button" @click="openExport('report')"><Document />季度报告</button>
       </nav>
       <div class="rail-footer"><span class="local-dot"></span> 单机 Demo</div>
     </aside>
@@ -428,14 +470,13 @@ onUnmounted(() => {
     <main id="events" class="workspace">
       <header class="page-heading">
         <div>
-          <h1>{{ fullView ? '全机 TCP' : '外联事件' }}</h1>
-          <p>{{ fullView ? '查看 IPv4 和 IPv6 连接，按进程核对端点、方向和观测依据' : '查看 Windows TCP 连接、规则判定与取证记录' }}</p>
+          <h1>{{ fullView ? '终端观测' : '外联事件' }}</h1>
+          <p>{{ fullView ? '按主机和时间查询网络活动与资产' : '查看 Windows TCP 连接、规则判定与取证记录' }}</p>
         </div>
         <div v-if="!fullView" class="page-actions">
           <el-button :icon="Document" @click="openExport('report')">导出季度报告</el-button>
           <el-button type="primary" :icon="Download" @click="openExport('csv')">导出风险 CSV</el-button>
         </div>
-        <el-button v-else :icon="Search" @click="contextOpen = true">终端观测记录</el-button>
       </header>
 
       <div v-if="exportNotice" class="export-notice">
@@ -443,13 +484,7 @@ onUnmounted(() => {
         <el-button link type="primary" @click="showAudit(exportNotice.export_id)">查看交付记录</el-button>
       </div>
 
-      <section v-if="fullView" class="metrics full-metrics" aria-label="全机 TCP 观测统计">
-        <div class="metric">
-          <span class="metric-icon total"><DataLine /></span>
-          <span class="metric-content"><span>已观测</span><strong>{{ total ?? '—' }}</strong></span>
-        </div>
-      </section>
-      <section v-else class="metrics" aria-label="当前时间与来源下的事件统计">
+      <section v-if="!fullView" class="metrics" aria-label="当前时间与来源下的事件统计">
         <button class="metric" :class="{ selected: !status }" type="button" @click="status = ''; applyFilters()">
           <span class="metric-icon total"><DataLine /></span>
           <span class="metric-content"><span>事件总数</span><strong>{{ total ?? '—' }}</strong></span>
@@ -462,9 +497,16 @@ onUnmounted(() => {
       </section>
 
       <section class="event-panel" aria-labelledby="list-heading">
+        <div v-if="fullView" class="source-tabs observation-tabs" role="tablist" aria-label="观测类型">
+          <button v-for="(item, index) in observationKinds" :id="'tab-' + item.value" :key="item.value"
+            type="button" role="tab" aria-controls="observation-panel" :aria-selected="activeKind === item.value"
+            :tabindex="activeKind === item.value ? 0 : -1" :class="{ chosen: activeKind === item.value }"
+            @click="selectObservation(item.value)" @keydown="moveTab($event, index)">{{ item.label }}</button>
+        </div>
         <header class="panel-head">
           <div class="panel-title">
-            <h2 id="list-heading">连接记录</h2>
+            <h2 id="list-heading">{{ fullView ? observation.label : '连接记录' }}</h2>
+            <span v-if="fullView && !contextView && total !== null" class="muted">共 {{ total }} 条</span>
             <span v-if="lastUpdated" class="auto-refresh" :class="{ offline: problem }">
               <span></span>{{ problem ? '刷新失败' : '自动刷新' }}
             </span>
@@ -477,9 +519,9 @@ onUnmounted(() => {
             :class="{ chosen: source === item.value }" @click="selectSource(item.value)">{{ item.label }}</button>
         </div>
 
-        <form class="filters" @submit.prevent="applyFilters">
+        <form class="filters" :class="{ 'observation-filters': fullView }" @submit.prevent="applyFilters">
           <label class="host-filter">主机
-            <el-input v-model="host" :prefix-icon="Search" placeholder="输入主机 ID" clearable @clear="applyFilters" />
+            <el-input v-model="host" :prefix-icon="Search" placeholder="输入主机 ID" aria-label="主机" clearable @clear="applyFilters" />
           </label>
           <label v-if="!fullView" class="status-filter">状态
             <el-select v-model="status" :empty-values="[null, undefined]" aria-label="状态" @change="applyFilters">
@@ -487,12 +529,12 @@ onUnmounted(() => {
               <el-option v-for="state in states" :key="state.value" :label="state.label" :value="state.value" />
             </el-select>
           </label>
-          <label v-else class="peer-filter">对端范围
+          <label v-else-if="!contextView" class="peer-filter">对端范围
             <el-select v-model="peerScope" :empty-values="[null, undefined]" aria-label="对端范围" @change="applyFilters">
               <el-option v-for="item in peerScopes" :key="item.value" :label="item.label" :value="item.value" />
             </el-select>
           </label>
-          <label class="status-filter">采集环境
+          <label v-if="!contextView" class="status-filter">采集环境
             <el-select v-model="environment" :empty-values="[null, undefined]" aria-label="事件采集环境" @change="applyFilters">
               <el-option v-for="item in environments" :key="item.value" :label="item.label" :value="item.value" />
             </el-select>
@@ -509,10 +551,38 @@ onUnmounted(() => {
             <span>至</span>
             <input v-model="toDate" type="date" aria-label="结束日期" :min="fromDate || undefined">
           </fieldset>
-          <el-button native-type="submit" :icon="Filter">筛选</el-button>
+          <label v-if="fullView" class="pid-filter">PID
+            <el-input v-model="pid" aria-label="PID" placeholder="进程编号" inputmode="numeric" maxlength="10" clearable @clear="applyFilters" />
+          </label>
+          <label v-if="contextView" class="observation-keyword">{{ observation.search }}
+            <el-input v-model="keyword" :aria-label="observation.search" :placeholder="observation.placeholder"
+              maxlength="255" clearable @clear="applyFilters" />
+          </label>
+          <label v-if="contextView && activeKind === 'asset'" class="status-filter">资产类别
+            <el-select v-model="assetCategory" aria-label="资产类别" :empty-values="[null, undefined]" @change="applyFilters">
+              <el-option v-for="item in assetCategories" :key="item.value" :label="item.label" :value="item.value" />
+            </el-select>
+          </label>
+          <div class="filter-actions">
+            <el-button v-if="fullView" @click="filterToday">今天</el-button>
+            <el-button native-type="submit" type="primary" :icon="Filter">筛选</el-button>
+          </div>
         </form>
 
+        <div :id="fullView ? 'observation-panel' : undefined" :role="fullView ? 'tabpanel' : undefined"
+          :aria-labelledby="fullView ? 'tab-' + activeKind : undefined" :aria-busy="loading">
+        <details v-if="fullView" :key="activeKind" class="field-guide">
+          <summary>字段说明</summary>
+          <p>主机是终端标识，点击可筛选这台主机。PID 是 Windows 为运行中的进程分配的编号，进程退出后编号可能被其他进程使用。</p>
+          <p v-if="activeKind === 'tcp'">本端是本机套接字，对端是另一端。方向依据来自 ETW 观测到的连接建立事件。仅从快照看到的连接可能显示方向未知。</p>
+          <p v-else-if="activeKind === 'dns'">A 查询请求 IPv4 地址，AAAA 查询请求 IPv6 地址。状态来自 Windows DNS 客户端，IP 答案是采集到的地址。查询完成和建立 TCP 连接属于两条独立记录。</p>
+          <p v-else-if="activeKind === 'udp_endpoint'">每条记录是采样时绑定的本地端点。<code>::</code> 表示任意本机 IPv6 地址，<code>0.0.0.0</code> 表示任意本机 IPv4 地址。范围 ID 用于区分 IPv6 本地接口。远端和方向超出当前采集范围。</p>
+          <p v-else>每条记录是一项采样时看到的资产。软件条目来自已安装清单，进程条目才有 PID。登录和 USB 设备各自显示对应的属性。</p>
+        </details>
         <div v-if="problem" class="request-error" role="alert">{{ problem }}</div>
+        <ContextTable v-if="contextView" :key="activeKind" :kind="activeKind" :label="observation.label" :rows="events"
+          :loading="loading" :local-parts="localParts" :short-host="shortHost" @filter-host="filterHost" />
+        <template v-else>
         <el-table :data="events" row-key="event_id" class="events-table" @row-click="showEvent">
           <el-table-column label="本地时间" width="144">
             <template #default="{ row }">
@@ -527,7 +597,12 @@ onUnmounted(() => {
               <div v-if="fullView && row.process_path" class="cell-secondary process-path" :title="row.process_path">{{ row.process_path }}</div>
             </template>
           </el-table-column>
-          <el-table-column prop="host_id" label="主机" min-width="118" show-overflow-tooltip />
+          <el-table-column label="主机" min-width="128">
+            <template #default="{ row }">
+              <button class="host-link mono" type="button" :title="row.host_id" :aria-label="'筛选主机 ' + row.host_id"
+                @click.stop="filterHost(row.host_id)">{{ shortHost(row.host_id) }}</button>
+            </template>
+          </el-table-column>
           <el-table-column v-if="fullView" label="本端" min-width="146">
             <template #default="{ row }">
               <div class="cell-primary mono" :title="endpoint(row.src_ip, row.src_port, row.src_scope_id)">{{ endpoint(row.src_ip, row.src_port, row.src_scope_id) }}</div>
@@ -572,11 +647,12 @@ onUnmounted(() => {
             <span v-if="fullView" class="cell-secondary">{{ peerScopeName(row.peer_scope) }} · {{ directionName(row.direction) }}</span>
             <span class="mobile-event-meta">
               <span class="source-label" :class="row.source">{{ sourceName(row.source) }}</span>
-              <span>{{ environmentName(row.environment) }} · {{ row.host_id }} · <time :datetime="row.ts_utc">{{ localParts(row.ts_utc).join(' ') }}</time></span>
+              <span>{{ environmentName(row.environment) }} · <span :title="row.host_id">{{ shortHost(row.host_id) }}</span> · <time :datetime="row.ts_utc">{{ localParts(row.ts_utc).join(' ') }}</time></span>
             </span>
           </button>
           <el-empty v-if="!events.length" :image-size="68" :description="loading ? '正在读取连接记录' : '当前筛选范围没有连接记录'" />
         </div>
+        </template>
 
         <footer class="pagination">
           <span>第 {{ page }} 页 · 本页 {{ events.length }} 条</span>
@@ -585,6 +661,7 @@ onUnmounted(() => {
             <el-button :icon="ArrowRight" aria-label="下一页" :disabled="!hasMore || loading" @click="turnPage(1)" />
           </div>
         </footer>
+        </div>
       </section>
     </main>
 
@@ -670,7 +747,7 @@ onUnmounted(() => {
             <el-option v-for="item in environments" :key="item.value" :label="item.label" :value="item.value" />
           </el-select>
         </label>
-        <p>{{ exportMode === 'report' ? '按 UTC 季度导出统计摘要、事件明细和口径附录（XLSX）' : '起止日期均包含。按日期、环境、来源和风险等级统计唯一事件数。' }}</p>
+        <p>{{ exportMode === 'report' ? '按 UTC 季度导出固定目标事件的统计摘要、事件明细和口径附录（XLSX）。' : '起止日期均包含。按日期、环境、来源和风险等级统计唯一事件数。' }}</p>
         <div class="report-actions">
           <el-button @click="exportOpen = false">取消</el-button>
           <el-button native-type="submit" type="primary" :icon="Download" :loading="exportBusy">生成并下载</el-button>
@@ -678,21 +755,6 @@ onUnmounted(() => {
       </form>
     </el-dialog>
 
-    <el-dialog v-model="contextOpen" title="终端观测记录" width="min(94vw, 920px)" @open="loadContext()" @close="contextRequest?.abort()">
-      <p>按主列表已应用的日期和主机查询。</p>
-      <el-button-group aria-label="观测类型">
-        <el-button v-for="kind in contextKinds" :key="kind.value" :type="contextKind === kind.value ? 'primary' : 'default'"
-          :aria-pressed="contextKind === kind.value" @click="selectContextKind(kind.value)">{{ kind.label }}</el-button>
-      </el-button-group>
-      <p v-if="contextError" class="request-error" role="alert">{{ contextError }}</p>
-      <el-table v-loading="contextBusy" :data="contextRows" max-height="440" empty-text="所选范围内没有此类观测">
-        <el-table-column label="本地时间" width="162"><template #default="{ row }">{{ localParts(row.ts_utc).join(' ') }}</template></el-table-column>
-        <el-table-column prop="host_id" label="主机" width="150" />
-        <el-table-column label="PID" width="76"><template #default="{ row }">{{ row.pid || row.asset?.fields?.pid || '—' }}</template></el-table-column>
-        <el-table-column label="观测内容"><template #default="{ row }">{{ contextDescription(row) }}</template></el-table-column>
-      </el-table>
-      <el-button v-if="contextCursor" :disabled="contextBusy" @click="loadContext(true)">加载更多</el-button>
-    </el-dialog>
     <el-dialog v-model="auditOpen" title="交付记录" width="min(92vw, 630px)">
       <div v-if="auditError" class="request-error" role="alert">{{ auditError }}</div>
       <p v-if="auditBusy && !audit" class="muted">正在读取交付记录</p>

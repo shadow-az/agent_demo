@@ -12,6 +12,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -378,6 +379,48 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 			if len(result.Events) != 1 {
 				t.Fatalf("%s count: %d", kind, len(result.Events))
 			}
+		}
+		for _, tc := range []struct {
+			suffix string
+			count  int
+		}{
+			{"dns&q=EXAMPLE&pid=" + strconv.Itoa(int(e.PID)), 1},
+			{"dns&q=drive&pid=1", 0},
+			{"dns&q=%25", 0},
+			{"udp_endpoint&q=8530", 1},
+			{"udp_endpoint&q=853", 0},
+			{"asset&asset_category=software&q=fixture", 1},
+			{"asset&asset_category=process&q=fixture", 0},
+		} {
+			result := readResponse[struct{ Events []ContextFact }](t, request("GET", query+tc.suffix, nil, 200))
+			if len(result.Events) != tc.count {
+				t.Fatalf("%s returned %d records, want %d", tc.suffix, len(result.Events), tc.count)
+			}
+		}
+		request("GET", query+"asset&asset_category=invalid", nil, 400)
+		request("GET", query+"dns&pid=-1", nil, 400)
+
+		many := ContextBatch{id(), 3, "test-context", nil}
+		for i := 0; i < 101; i++ {
+			row := dns
+			row.ID, row.Host = id(), "context-page-test"
+			row.Time = dns.Time.Add(time.Duration(i) * time.Millisecond)
+			many.Events = append(many.Events, row)
+		}
+		request("POST", path, many, 200)
+		cursors := "/v1/context?from=2026-10-01T00:00:00Z&to=2026-10-02T00:00:00Z&host_id=context-page-test&kind=dns"
+		type contextPage struct {
+			Events []ContextFact
+			Next   string `json:"next_cursor"`
+		}
+		first := readResponse[contextPage](t, request("GET", cursors+"&q=drive", nil, 200))
+		if len(first.Events) != 100 || first.Next == "" {
+			t.Fatal("context cursor missing after a full page")
+		}
+		request("GET", cursors+"&q=another&cursor="+first.Next, nil, 400)
+		last := readResponse[contextPage](t, request("GET", cursors+"&q=drive&cursor="+first.Next, nil, 200))
+		if len(last.Events) != 1 || last.Events[0].ID != many.Events[0].ID || last.Next != "" {
+			t.Fatal("filtered cursor did not reach the remaining record")
 		}
 		send := func() Record {
 			e.ID = id()

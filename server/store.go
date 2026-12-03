@@ -188,6 +188,7 @@ type Filter struct {
 	From, To                          *time.Time
 	Host, Source, Status, Environment string
 	CaptureMode, PeerScope            string
+	PID                               int64 `json:",omitempty"`
 }
 
 const eventFilters = `($1::timestamptz IS NULL OR e.ts_utc >= $1)
@@ -195,10 +196,15 @@ const eventFilters = `($1::timestamptz IS NULL OR e.ts_utc >= $1)
 	AND ($3 = '' OR e.host_id = $3) AND ($4 = '' OR e.source = $4)
 	AND ($5 = '' OR e.environment = $5)
 	AND e.capture_mode = COALESCE(NULLIF($6, ''), 'targeted')
-	AND ($7 = '' OR e.peer_scope = $7)`
+	AND ($7 = '' OR e.peer_scope = $7)
+	AND ($8::bigint = 0 OR e.pid = $8)`
+
+func (f Filter) eventArgs() []any {
+	return []any{f.From, f.To, f.Host, f.Source, f.Environment, f.CaptureMode, f.PeerScope, f.PID}
+}
 
 func (s Store) summary(ctx context.Context, filter Filter) (map[string]int64, error) {
-	args := []any{filter.From, filter.To, filter.Host, filter.Source, filter.Environment, filter.CaptureMode, filter.PeerScope}
+	args := filter.eventArgs()
 	if filter.CaptureMode == captureFull {
 		var observed int64
 		err := s.pool.QueryRow(ctx, `SELECT count(*) FROM events e WHERE `+eventFilters, args...).Scan(&observed)
@@ -225,13 +231,13 @@ const recordLineage = `, e.environment, COALESCE(e.peer_scope, ''),
 const selectRecord = `SELECT e.payload, e.decision` + recordLineage
 
 func listRecords(ctx context.Context, db queries, filter Filter, offset int64, limit *int, after *eventCursor) ([]Record, error) {
-	sql := selectRecord + ` WHERE ` + eventFilters + ` AND ($8 = '' OR e.status = $8)`
-	args := []any{filter.From, filter.To, filter.Host, filter.Source, filter.Environment, filter.CaptureMode, filter.PeerScope, filter.Status, limit, offset}
+	sql := selectRecord + ` WHERE ` + eventFilters + ` AND ($9 = '' OR e.status = $9)`
+	args := append(filter.eventArgs(), filter.Status, limit, offset)
 	if after != nil {
-		sql += ` AND (e.ts_utc, e.event_id) < ($11::timestamptz, $12::text)`
+		sql += ` AND (e.ts_utc, e.event_id) < ($12::timestamptz, $13::text)`
 		args = append(args, after.At, after.ID)
 	}
-	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $9 OFFSET $10`, args...)
+	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $10 OFFSET $11`, args...)
 }
 
 func queryRecords(ctx context.Context, db queries, sql string, args ...any) ([]Record, error) {

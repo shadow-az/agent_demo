@@ -49,15 +49,17 @@
 
 ### 单台 Windows 全机 TCP
 
-结束原启动窗口后，双击 `Start-Full-TCP.cmd` 打开「全机 TCP」。它每 2 秒读取 IPv4 和 IPv6 连接表，记录处于已建立状态的进程套接字。控制台显示本端、对端、PID、进程路径和观测时间。对端范围按回环、私有或链路本地、其他地址筛选。可双击 `Run-Live.cmd` 产生回环测试连接，两端的进程套接字各有一条观测。
+结束原启动窗口后，双击 `Start-Full-TCP.cmd` 打开「终端观测」的 TCP 连接页签。Agent 每 2 秒读取 IPv4 和 IPv6 连接表，记录处于已建立状态的进程套接字。控制台显示本端、对端、PID、进程路径和观测时间。对端范围按回环、私有或链路本地、其他地址筛选。可双击 `Run-Live.cmd` 产生回环测试连接，两端的进程套接字各有一条观测。
 
-要捕捉短连接并查看建立方向和断开时间，请从 PowerShell 运行 `./Start-Full-TCP.cmd -EnableEtw` 并确认 Windows UAC。ETW Connect 表示出站，Accept 表示入站。仅有快照或断开依据的现存套接字显示方向未知。
+双击启动后，确认 Windows UAC 即可启用 ETW，捕捉短连接并查看建立方向和断开时间。ETW Connect 表示出站，Accept 表示入站。仅有快照或断开依据的现存套接字显示方向未知。取消 UAC 后，启动器会继续运行普通权限下可用的采集通道。
 
 全机观测只标记「已观测」。风险 CSV、季度 XLSX 和 R-06 首次目的地址判定使用固定目标事件。两种启动模式共用启动锁。结束当前窗口后再切换，已有数据保存在库里。全机待发批次保存到 `.demo/agent-queue-full`，容量为 200 MiB。达到容量时，`.demo/launcher-agent.log` 的 `queue_full` 记录该轮未能写入的观测数，已落盘批次等待补报。采样日志还记录两个地址族的读取状态及每轮耗时。
 
 ### DNS、UDP 与资产观测
 
-运行 `./Start-Full-TCP.cmd -CollectContext -EnableEtw`，在全机视图打开 **终端观测记录**。DNS 使用 Windows DNS Client ETW 完成事件。UDP 每 15 秒读取本地绑定 IP、端口、PID 和可用的 IPv6 范围 ID。安装或解压 osquery 5.24.x 后，将 `DEMO_OSQUERY_PATH` 指向 `osqueryi.exe`。启动器每 15 分钟采集进程、当前登录、USB 驱动关联设备和已安装软件。去掉 `-EnableEtw` 即可以普通权限演示 UDP 和资产。
+双击 `Start-Full-TCP.cmd` 会自动开启上下文采集。在「终端观测」切换 **TCP 连接、DNS 查询、UDP 本地端点或资产快照**。四个页签共用主机和日期筛选。DNS 可按域名和 PID 查找，UDP 可按本地 IP、端口和 PID 查找，资产可按类别和关键词查找。表格上方的「字段说明」解释各类观测的含义。
+
+DNS 使用 Windows DNS Client ETW 完成事件。UDP 每 15 秒读取本地绑定 IP、端口、PID 和可用的 IPv6 范围 ID。安装或解压 osquery 5.24.x 后，将 `DEMO_OSQUERY_PATH` 指向 `osqueryi.exe`。启动器每 15 分钟采集进程、当前登录、USB 驱动关联设备和已安装软件。需要跳过 UAC 时，可从 PowerShell 运行 `./Start-Full-TCP.cmd -NoEtw`。
 
 使用 `./Start-Demo.cmd -CollectContext -EnableEtw` 可在固定目标模式采集 DNS，为新入库的 TCP 事件提供 R-03、R-05 所需证据。同主机、PID 和答案 IP 在连接前 5 分钟内匹配时，记录候选域名。多个候选保留在详情中，R-03 只使用唯一候选。DNS、UDP 和资产均通过 Schema 3 上报，接口和字段见 [数据契约](docs/event-contract.md)。
 
@@ -123,10 +125,10 @@
 | --- | --- | --- |
 | GET | `/healthz` | 检查网关和数据库 |
 | POST | `/v1/events` | 接收 Schema 1、2、3 的批次，最多 200 条且解压后最多 1 MiB，支持 JSON 和 gzip |
-| GET | `/v1/events` | 按 `from`、`to`、`host_id`、`source`、`environment`、`status` 筛选，每页 50 条。全机视图传 `capture_mode=full`，可加 `peer_scope` |
+| GET | `/v1/events` | 按 `from`、`to`、`host_id`、`source`、`environment`、`status`、`pid` 筛选，每页 50 条。全机视图传 `capture_mode=full`，可加 `peer_scope` |
 | GET | `/v1/events/summary` | 汇总同一查询范围的状态计数。全机视图返回 `observed` |
 | GET | `/v1/events/{id}` | 读取连接快照和入库时的规则判定 |
-| GET | `/v1/context` | 按 `kind`、RFC3339 的 `from`、`to` 及可选 `host_id` 查询 DNS、UDP 本地端点或资产，以游标翻页 |
+| GET | `/v1/context` | 按 `kind`、RFC3339 的 `from`、`to` 及可选的 `host_id`、`pid`、`q`、`asset_category` 查询观测记录，以游标翻页 |
 | POST | `/v1/events/{id}/evidence` | 生成或返回已有的证据包，响应含摘要和下载地址 |
 | POST | `/v1/reports` | 接收 `quarter` 及可选的 `source`、`environment`，返回就绪的 XLSX 和交付记录 ID |
 | POST | `/v1/products/outbound-risk-daily/exports` | 接收 `from_date`、`to_date`（`YYYY-MM-DD`）及可选的 `source`、`environment`，返回就绪的 CSV 和交付记录 ID |

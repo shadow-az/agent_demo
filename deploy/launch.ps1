@@ -3,13 +3,16 @@ param(
     [ValidateSet('targeted', 'full')][string] $CaptureMode = 'targeted',
     [switch] $NoBrowser,
     [switch] $EnableEtw,
+    [switch] $NoEtw,
     [switch] $CollectContext,
     [string] $OsqueryPath = $env:DEMO_OSQUERY_PATH,
     [string] $QueuePath
 )
 
 $ErrorActionPreference = 'Stop'
-if ($EnableEtw -and $CaptureMode -ne 'full' -and !$CollectContext) { throw '-EnableEtw requires full TCP mode or -CollectContext.' }
+$collectTelemetry = $CollectContext -or $CaptureMode -eq 'full'
+$requestEtw = !$NoEtw -and ($EnableEtw -or $CaptureMode -eq 'full')
+if ($requestEtw -and !$collectTelemetry) { throw '-EnableEtw requires full TCP mode or -CollectContext.' }
 $root = Split-Path -Parent $PSScriptRoot
 $state = Join-Path $root '.demo'
 $gateway = Join-Path $state 'gateway.exe'
@@ -19,8 +22,8 @@ $url = "http://127.0.0.1:$Port"
 $consoleUrl = if ($CaptureMode -eq 'full') { "$url/?capture_mode=full" } else { $url }
 $lockPath = Join-Path $state 'launcher.lock'
 $sessionName = "$CaptureMode $Port"
-if ($CollectContext) { $sessionName += ' context' }
-if ($EnableEtw) { $sessionName += ' etw' }
+if ($collectTelemetry) { $sessionName += ' context' }
+if ($requestEtw) { $sessionName += ' etw' }
 if ($QueuePath) {
     $QueuePath = [IO.Path]::GetFullPath($QueuePath)
     $sessionName += " queue=$QueuePath"
@@ -94,7 +97,7 @@ function Get-MatchingAgent {
     if ($mode -ne $CaptureMode -or $gatewayPort -ne $Port) {
         throw "An Agent is running in $mode mode on port $gatewayPort. Stop its launch window before switching."
     }
-    if ($CollectContext -or $EnableEtw -or $QueuePath -or $command -match '\s--(?:context|queue)\s') {
+    if ($collectTelemetry -or $requestEtw -or $QueuePath -or $command -match '\s--(?:context|queue)\s') {
         throw 'Close the existing Agent before changing context collection or ETW privileges.'
     }
     return $running[0]
@@ -173,7 +176,7 @@ try {
     }
 
     $features = Invoke-RestMethod -Uri "$url/healthz" -TimeoutSec 3
-    if ($CollectContext -and $features.context_schema -ne 3) {
+    if ($collectTelemetry -and $features.context_schema -ne 3) {
         throw 'Context collection requires the current gateway. Restart it with the current build.'
     }
     if (!$features.event_cursor) {
@@ -186,7 +189,7 @@ try {
         Write-Host "Starting the Windows Agent ($CaptureMode)..."
         $arguments = @('--gateway-port', $Port)
         if ($CaptureMode -eq 'full') { $arguments += @('--capture-mode', 'full') }
-        if ($CollectContext) { $arguments += @('--context', 'on') }
+        if ($collectTelemetry) { $arguments += @('--context', 'on') }
         $launcherHost = & $agent --print-host-id
         if ($LASTEXITCODE -or !$launcherHost) { throw 'Cannot resolve the Agent host ID.' }
         $arguments += @('--host-id', $launcherHost)
@@ -195,19 +198,33 @@ try {
             $agentStop = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\OutboundDemo.Stop.$PID")
             $arguments += @('--launcher-pid', $PID)
         }
-        if ($EnableEtw) {
-            $agentProcess = Start-Process $agent -ArgumentList $arguments -WorkingDirectory $root -Verb RunAs -WindowStyle Hidden -PassThru
-        } else {
+        if ($requestEtw) {
+            Write-Host 'Confirm Windows UAC to enable short TCP connections and DNS events.'
+            $agentStart = [Diagnostics.ProcessStartInfo]::new($agent, ($arguments -join ' '))
+            $agentStart.WorkingDirectory = $root
+            $agentStart.UseShellExecute = $true
+            $agentStart.Verb = 'runas'
+            $agentStart.WindowStyle = 'Hidden'
+            try {
+                $agentProcess = [Diagnostics.Process]::Start($agentStart)
+            } catch {
+                $failure = $_.Exception.GetBaseException()
+                if ($failure -isnot [ComponentModel.Win32Exception] -or $failure.NativeErrorCode -ne 1223) { throw }
+                Write-Host 'UAC was cancelled. Continuing without elevation.'
+            }
+        }
+        $ordinaryAgent = !$agentProcess
+        if ($ordinaryAgent) {
             $agentProcess = Start-DemoProcess $agent $arguments 'launcher-agent'
         }
         Start-Sleep -Milliseconds 450
         if ($agentProcess.HasExited) { throw 'The Agent exited during startup. See .demo/launcher-agent.err.' }
-        if (!$EnableEtw -and (Select-String -LiteralPath (Join-Path $state 'launcher-agent.log') -Pattern '^(kernel_network_status|dns_etw_status)=5$' -Quiet -ErrorAction SilentlyContinue)) {
-            Write-Host 'ETW permission denied. TCP snapshots are active. For short connections, close this window and start Start-Full-TCP.cmd -EnableEtw.'
+        if ($ordinaryAgent -and (Select-String -LiteralPath (Join-Path $state 'launcher-agent.log') -Pattern '^(kernel_network_status|dns_etw_status)=5$' -Quiet -ErrorAction SilentlyContinue)) {
+            Write-Host 'ETW requires permission on this Windows session. TCP and UDP snapshots are active. Confirm UAC at the next full-mode launch to enable ETW.'
         }
     }
 
-    if ($CollectContext -and !$runningAgent) {
+    if ($collectTelemetry -and !$runningAgent) {
         if (!$OsqueryPath) {
             $OsqueryPath = Join-Path $root '.dev-tools/osquery-5.24.1/osquery-5.24.1.windows_x86_64/Program Files/osquery/osqueryi.exe'
         }

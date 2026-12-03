@@ -137,6 +137,13 @@ func readFilter(params url.Values) (Filter, error) {
 	if filter.Host != "" && !validHost(filter.Host) {
 		return filter, errors.New("主机 ID 无效")
 	}
+	if value := params.Get("pid"); value != "" {
+		pid, err := strconv.ParseUint(value, 10, 32)
+		if err != nil || pid == 0 {
+			return filter, errors.New("PID 必须是 1 至 4294967295 的整数")
+		}
+		filter.PID = int64(pid)
+	}
 	if filter.Source != "" && !validSource(filter.Source) {
 		return filter, errors.New("数据来源无效")
 	}

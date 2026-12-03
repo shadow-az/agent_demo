@@ -35,6 +35,8 @@ Schema 1 沿用既有字段和幂等口径。Schema 2 用于现场全机 TCP，�
 | `udp_endpoint` | 采样时一个进程的 UDP 本地绑定端点 | PID、本地 IP、端口、IPv6 范围 ID |
 | `asset` | 本次 osquery 快照的一项资产或会话观测 | 类别、进程 PID 和路径、登录账号与类型、USB 设备标识，或软件名和版本等对应字段 |
 
-使用 `GET /v1/context` 按 `kind`、可选的 `host_id`、必填的 RFC3339 `from` 和 `to` 查询。`from` 包含在范围内，`to` 为独占上界。范围最多 180 天，按观测时间倒序每页返回 100 条，下一页使用 `next_cursor`。
+使用 `GET /v1/context` 按 `kind`、可选的 `host_id`、必填的 RFC3339 `from` 和 `to` 查询。`from` 包含在范围内，`to` 为独占上界。范围最多 180 天，按观测时间倒序每页返回 100 条，下一页使用 `next_cursor` 并沿用相同的筛选条件。
+
+`pid` 精确匹配进程编号，资产查询中匹配进程快照的 PID。`q` 在 DNS 中匹配域名的一部分，在 UDP 中匹配本地 IP 的一部分或完整端口，在资产中匹配名称、版本等属性值的一部分。文字匹配忽略大小写。`asset_category` 可指定 `process`、`login`、`device` 或 `software`。
 
 固定目标 TCP 在首次入库时，根据同主机、PID、目的 IP 和之前 5 分钟内的 DNS 成功答案生成候选。匹配依据随判定保留 DNS 事件 ID 和观测时间。全机 TCP 的详情按查询时已有的 DNS 数据显示候选。风险 CSV 和季度 XLSX 使用首次入库的固定目标判定。三类观测各自在自己的粒度上计数。

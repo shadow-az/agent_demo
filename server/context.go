@@ -204,16 +204,39 @@ func (a API) contextList(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, err.Error())
 		return
 	}
-	f.Status = kind
-	after, err := decodeCursor(p.Get("cursor"), f)
+	query := strings.TrimSpace(p.Get("q"))
+	if len(query) > 255 || strings.ContainsRune(query, 0) {
+		apiError(w, 400, "查询关键词最多 255 字节")
+		return
+	}
+	category := p.Get("asset_category")
+	if category != "" && (kind != "asset" || assetFields[category] == nil) {
+		apiError(w, 400, "资产类别无效")
+		return
+	}
+	filter := struct {
+		Filter
+		Kind, Query, Category string
+	}{f, kind, query, category}
+	after, err := decodeCursor(p.Get("cursor"), filter)
 	if err != nil {
 		apiError(w, 400, err.Error())
 		return
 	}
-	args := []any{kind, f.From, f.To, f.Host}
-	sql := `SELECT payload FROM context_observations WHERE kind=$1 AND ts_utc >= $2 AND ts_utc < $3 AND ($4='' OR host_id=$4)`
+	args := []any{kind, f.From, f.To, f.Host, f.PID, query, category}
+	sql := `SELECT payload FROM context_observations WHERE kind=$1 AND ts_utc >= $2 AND ts_utc < $3
+		AND ($4='' OR host_id=$4) AND ($5::bigint=0 OR pid=$5 OR payload#>>'{asset,fields,pid}'=$5::text)
+		AND ($7='' OR payload#>>'{asset,category}'=$7)
+		AND ($6='' OR CASE kind
+			WHEN 'dns' THEN strpos(lower(payload#>>'{dns,name}'),lower($6))>0
+			WHEN 'udp_endpoint' THEN strpos(lower(payload#>>'{udp,ip}'),lower($6))>0 OR payload#>>'{udp,port}'=$6
+			WHEN 'asset' THEN EXISTS (
+				SELECT FROM jsonb_each_text(payload#>'{asset,fields}') AS field
+				WHERE strpos(lower(field.value),lower($6))>0
+			)
+		END)`
 	if after != nil {
-		sql += ` AND (ts_utc,event_id)<($5::timestamptz,$6::text)`
+		sql += ` AND (ts_utc,event_id)<($8::timestamptz,$9::text)`
 		args = append(args, after.At, after.ID)
 	}
 	rows, err := a.store.pool.Query(r.Context(), sql+` ORDER BY ts_utc DESC,event_id DESC LIMIT 101`, args...)
@@ -230,7 +253,7 @@ func (a API) contextList(w http.ResponseWriter, r *http.Request) {
 	if len(facts) > 100 {
 		facts = facts[:100]
 		last := facts[99]
-		next = encodeCursor(Record{Event: Event{Time: last.Time, ID: last.ID}}, f)
+		next = encodeCursor(Record{Event: Event{Time: last.Time, ID: last.ID}}, filter)
 	}
 	writeJSON(w, 200, map[string]any{"events": facts, "next_cursor": next})
 }

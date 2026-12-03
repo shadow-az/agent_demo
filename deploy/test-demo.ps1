@@ -12,7 +12,7 @@ $hostID = "demo-acceptance-$tag"
 $created = $false
 
 function Start-Launcher([string] $entry, [string] $queue) {
-    $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, ('/d /c {0} -NoBrowser -Port {1} -QueuePath "{2}"' -f $entry,$port,$queue))
+    $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, ('/d /c {0} -NoBrowser -NoEtw -Port {1} -QueuePath "{2}"' -f $entry,$port,$queue))
     $info.WorkingDirectory = $root
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
