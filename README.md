@@ -101,7 +101,7 @@
 
 ## 事件粒度和字段字典
 
-一条事件代表某台 Windows 终端上的一个进程在某时刻被观测到的一条 TCP 连接。Agent 上传 Schema 1。网关将已接受的批次与首次入库的事件关联。
+一条 TCP 事件代表某台 Windows 终端上的一个进程套接字的一次连接。固定目标和回放使用 Schema 1，全机 TCP 使用带生命周期的 Schema 2。DNS、UDP 本地端点和资产各自按 Schema 3 的观测粒度上报。网关保留首次成功入库的批次。 [数据契约](docs/event-contract.md)
 
 | 字段 | 含义 |
 | --- | --- |
@@ -109,8 +109,9 @@
 | `host_id`、`pid`、`process_path` | 终端标识、进程 ID、进程路径。路径不可读时为 `null` |
 | `src_ip`、`src_port`、`dst_ip`、`dst_port`、`protocol` | TCP 连接五元组 |
 | `ts_utc` | UTC 观测时刻，也是报表季度和 CSV 日期的归属依据 |
-| `source` | `live` 表示现场 TCP 快照，`replay` 表示固定样例 |
-| `capture_mode`、`peer_scope`、`direction` | 全机记录为 `full`，返回对端范围和方向 `unknown`。省略采集模式的历史与固定目标事件按固定目标处理 |
+| `source` | `live` 表示现场 TCP，`replay` 表示固定样例 |
+| `capture_mode`、`peer_scope`、`direction` | 全机为 `full`，返回对端范围。ETW Connect 和 Accept 分别给出 `outbound` 和 `inbound`，缺少建立依据时返回 `unknown`。历史与固定目标省略模式时按固定目标查询 |
+| `tcp.snapshot`、`tcp.open_kind`、`tcp.opened_at`、`tcp.closed_at` | 全机事件记录快照依据及 ETW 建立、断开信息。生命周期补传沿用原事件 ID |
 | `src_scope_id`、`dst_scope_id` | 全机 IPv6 记录可带的本端及对端接口范围 ID |
 | `environment` | 网关写入 `demo` 表示演示环境，旧记录为 `unknown` |
 | `batch` | 首次入库的批次 ID、`schema_ver`、`agent_ver` 和 UTC 接收时间。旧记录缺失时为 `null` |
@@ -121,10 +122,11 @@
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | GET | `/healthz` | 检查网关和数据库 |
-| POST | `/v1/events` | 接收 schema 版本 1 的批次，最多 200 条且解压后最多 1 MiB，支持 JSON 和 gzip |
+| POST | `/v1/events` | 接收 Schema 1、2、3 的批次，最多 200 条且解压后最多 1 MiB，支持 JSON 和 gzip |
 | GET | `/v1/events` | 按 `from`、`to`、`host_id`、`source`、`environment`、`status` 筛选，每页 50 条。全机视图传 `capture_mode=full`，可加 `peer_scope` |
 | GET | `/v1/events/summary` | 汇总同一查询范围的状态计数。全机视图返回 `observed` |
 | GET | `/v1/events/{id}` | 读取连接快照和入库时的规则判定 |
+| GET | `/v1/context` | 按 `kind`、RFC3339 的 `from`、`to` 及可选 `host_id` 查询 DNS、UDP 本地端点或资产，以游标翻页 |
 | POST | `/v1/events/{id}/evidence` | 生成或返回已有的证据包，响应含摘要和下载地址 |
 | POST | `/v1/reports` | 接收 `quarter` 及可选的 `source`、`environment`，返回就绪的 XLSX 和交付记录 ID |
 | POST | `/v1/products/outbound-risk-daily/exports` | 接收 `from_date`、`to_date`（`YYYY-MM-DD`）及可选的 `source`、`environment`，返回就绪的 CSV 和交付记录 ID |
@@ -139,6 +141,13 @@
 控制台默认从当前 UTC 季度起点所在的本地日期查至今天。列表和摘要均传 `pagination=cursor`、`from`、`to`，时间窗最长 180 天。列表每页默认 50 条，API 可用 `limit=1..1000` 调整，下一页传响应中的 `next_cursor` 作为 `cursor` 并沿用筛选条件。新事件插入前面时，继续翻页仍从上次的时间和事件 ID 之后读取。旧客户端使用原 `page` 参数可继续查询。
 
 ## 回归验证
+
+构建后可用下方命令做单机验收。第一条从独立空库启动两个入口，检查样例计数、制品摘要和报告重算。第二条需要确认 Windows UAC，启用 ETW，使用独立库和队列检查 TCP 生命周期、断网补报、DNS、UDP、资产及 30 分钟运行指标。第二条依赖已启动的项目 PostgreSQL 和 osquery 5.24.x。 [阶段 0 验收记录](docs/acceptance/demo-closeout.md)
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\test-demo.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\test-tcp-lifecycle.ps1 -IncludeContext -Minutes 30
+```
 
 构建完成、项目 PostgreSQL 已启动后，在项目根目录的 PowerShell 运行以下命令。测试会使用临时队列、回环 TCP 连接和独立的 PostgreSQL schema，覆盖永久拒绝、临时失败、确认条数错误、Agent 重启、并发翻页、旧证据下载及季度报告重算。
 
