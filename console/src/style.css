@@ -169,15 +169,33 @@ svg { display: block; }
 .field-guide { padding: 10px 20px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
 .field-guide summary { cursor: pointer; color: #08705e; font-weight: 600; width: fit-content; }
 .field-guide p { line-height: 1.65; margin-top: 7px; }
+.field-explanations { display: grid; gap: 0; margin: 8px 0 0; font-size: 13px; }
+.field-explanations > div { display: grid; grid-template-columns: minmax(100px, 160px) minmax(0, 1fr); gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.field-explanations > div:last-child { border-bottom: 0; }
+.field-explanations dt { font-weight: 650; color: var(--ink); }
+.field-explanations dd { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
+.observation-explainer { margin: 10px 0; padding: 10px 12px; border-radius: 7px; background: #f0f7f4; color: #3d5f56; font-size: 13px; line-height: 1.6; }
 .host-link { padding: 2px 0; color: #08705e; border: 0; background: transparent; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .host-link:hover { text-decoration: underline; }
 .context-value { overflow-wrap: anywhere; }
-.context-primary { font-weight: 650; }
+.observation-choices { padding: 18px 20px 20px; background: #f0f7f4; border-block: 1px solid #dfede7; }
+.observation-choice-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.observation-choices h3 { font-size: 17px; font-weight: 680; }
+.observation-choices p { margin-top: 5px; color: var(--muted); font-size: 13px; line-height: 1.55; }
+.observation-choice-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; margin-top: 15px; }
+.observation-choice { display: flex; align-items: flex-start; gap: 9px; padding: 12px; min-height: 69px; text-align: left; color: var(--ink); background: #fff; border: 1px solid #d8e7e1; border-radius: 8px; cursor: pointer; }
+.observation-choice:hover { border-color: #82bdae; }
+.observation-choice.is-selected { border-color: #218c70; box-shadow: inset 0 0 0 1px #218c70; background: #e5f4eb; }
+.observation-choice svg { color: #0d735c; width: 17px; flex: 0 0 17px; margin-top: 2px; }
+.observation-choice strong, .observation-choice small { display: block; }
+.observation-choice strong { font-size: 14px; }
+.observation-choice small { margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.context-filters { padding-block: 12px; border-bottom: 1px solid var(--line); }
+.context-active-filters { flex-basis: 100%; grid-column: 1 / -1; display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
+.context-result { display: inline-block; padding: 2px 8px; margin-bottom: 2px; border-radius: 5px; font-weight: 650; font-size: 12px; background: #eef2f3; color: #415e64; }
+.context-result.answered { background: #e1f2e9; color: #12654d; }
+.context-result.failed { background: #fff0dc; color: #7b500f; }
 .context-table tbody tr { cursor: default; }
-.context-attributes { display: grid; gap: 3px; margin: 0; }
-.context-attributes > div { display: flex; align-items: baseline; gap: 7px; }
-.context-attributes dt { color: var(--muted); flex: none; font-size: 12px; }
-.context-attributes dd { margin: 0; overflow-wrap: anywhere; }
 .filters {
   display: flex;
   align-items: end;
@@ -251,9 +269,14 @@ svg { display: block; }
 }
 .detail-grid dt { color: var(--muted); }
 .detail-grid dd { margin: 0; overflow-wrap: anywhere; }
+.dns-references { margin-top: 6px; }
+.dns-references summary { cursor: pointer; color: #08705e; }
+.dns-references > div { margin-top: 5px; }
 .detail-section { margin-top: 22px; }
 .detail-section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 11px; }
 .detail-section-head h3 { font-size: 15px; }
+.review-form { display: grid; gap: 10px; }
+.review-form label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
 .detail-section-head > span, .muted { color: var(--muted); font-size: 12px; }
 .rule-list { margin: 0; padding: 0; list-style: none; }
 .rule-list li { display: grid; grid-template-columns: 52px 1fr auto; gap: 8px; border-bottom: 1px solid var(--line); padding: 9px 0; font-size: 13px; }
@@ -292,6 +315,11 @@ svg { display: block; }
   .observation-filters > label { width: 100%; min-width: 0; }
   .observation-filters > .dates, .observation-filters > .filter-actions { grid-column: 1 / -1; }
   .field-guide { padding-left: 12px; padding-right: 12px; }
+  .field-guide .field-explanations > div { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .observation-choices { padding-inline: 12px; }
+  .observation-choice-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .observation-choice { padding: 10px; gap: 7px; }
+  .context-filters > .observation-keyword { grid-column: 1 / -1; }
   .events-table { display: none; }
   .mobile-events { display: block; }
   .mobile-event {

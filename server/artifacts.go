@@ -18,12 +18,13 @@ import (
 )
 
 type Artifact struct {
-	ID       string  `json:"id"`
-	Kind     string  `json:"-"`
-	EventID  *string `json:"event_id,omitempty"`
-	Filename string  `json:"filename"`
-	SHA256   string  `json:"sha256"`
-	Content  []byte  `json:"-"`
+	ObservationOnly bool    `json:"-"`
+	ID              string  `json:"id"`
+	Kind            string  `json:"-"`
+	EventID         *string `json:"event_id,omitempty"`
+	Filename        string  `json:"filename"`
+	SHA256          string  `json:"sha256"`
+	Content         []byte  `json:"-"`
 }
 
 func digest(content []byte) string {
@@ -34,13 +35,17 @@ func digest(content []byte) string {
 func makeEvidence(record Record) (Artifact, error) {
 	var content bytes.Buffer
 	writer := zip.NewWriter(&content)
-	entries := []struct {
+	type evidenceEntry struct {
 		name  string
 		value any
-	}{
+	}
+	entries := []evidenceEntry{
 		{"event.json", record.Event},
 		{"process.json", map[string]any{"pid": record.PID, "process_path": record.Process}},
 		{"decision.json", record.Decision},
+	}
+	if record.AssessmentBatch != "" {
+		entries = append(entries, evidenceEntry{"lineage.json", map[string]any{"first_batch": record.Batch, "assessment_batch_id": record.AssessmentBatch}})
 	}
 	files := make(map[string]string, len(entries))
 	write := func(name string, value any) error {
@@ -76,7 +81,8 @@ func makeEvidence(record Record) (Artifact, error) {
 	}
 	return Artifact{
 		ID: ulid.Make().String(), Kind: "evidence", EventID: &record.ID,
-		Filename: "evidence-" + record.ID + ".zip", SHA256: digest(content.Bytes()), Content: content.Bytes(),
+		ObservationOnly: record.Status == statusObserved,
+		Filename:        "evidence-" + record.ID + ".zip", SHA256: digest(content.Bytes()), Content: content.Bytes(),
 	}, nil
 }
 
@@ -127,6 +133,27 @@ var reportFields = map[string][]string{
 	appendixSheet: {"统计起点 UTC（含）", "统计终点 UTC（不含）", "来源", "采集环境", "规则版本", "待研判下限", "预警下限"},
 }
 
+func reportFieldsFor(version int) map[string][]string {
+	if version == 1 {
+		return reportFields
+	}
+	fields := maps.Clone(reportFields)
+	fields[detailSheet] = append(slices.Clone(fields[detailSheet]), "采集模式")
+	fields[appendixSheet] = append(slices.Clone(fields[appendixSheet]), "采集模式筛选")
+	return fields
+}
+
+func captureModeLabel(mode string) string {
+	switch mode {
+	case captureFull:
+		return "全机出站"
+	case captureTargeted:
+		return "固定目标"
+	default:
+		return "全部已判定"
+	}
+}
+
 func environmentLabel(environment string) string {
 	switch environment {
 	case environmentDemo:
@@ -138,7 +165,7 @@ func environmentLabel(environment string) string {
 	}
 }
 
-func makeReport(selection ExportSelection, policies []RulePolicy, records []Record) (Artifact, error) {
+func makeReport(selection ExportSelection, policies []RulePolicy, records []Record, version int) (Artifact, error) {
 	book := excelize.NewFile()
 	defer book.Close()
 	const summary, details, appendix = summarySheet, detailSheet, appendixSheet
@@ -191,8 +218,9 @@ func makeReport(selection ExportSelection, policies []RulePolicy, records []Reco
 	if len(records) == 0 {
 		includeRules(legacyRules)
 	}
-	detailHeader := make([]any, len(reportFields[details]))
-	for i, field := range reportFields[details] {
+	detailFields := reportFieldsFor(version)[details]
+	detailHeader := make([]any, len(detailFields))
+	for i, field := range detailFields {
 		detailHeader[i] = field
 	}
 	rows := [][]any{detailHeader}
@@ -227,9 +255,17 @@ func makeReport(selection ExportSelection, policies []RulePolicy, records []Reco
 		if record.Process != nil {
 			process = *record.Process
 		}
-		rows = append(rows, []any{record.ID, record.Host, record.Time.UTC().Format(time.RFC3339Nano),
+		row := []any{record.ID, record.Host, record.Time.UTC().Format(time.RFC3339Nano),
 			record.PID, process, record.DestinationIP, record.DestinationPort, sourceLabel(record.Source),
-			statusLabel(record.Status), record.Score, hitNames, record.RuleVersion, environmentLabel(record.Environment)})
+			statusLabel(record.Status), record.Score, hitNames, record.RuleVersion, environmentLabel(record.Environment)}
+		if version >= 2 {
+			mode := record.CaptureMode
+			if mode == "" {
+				mode = captureTargeted
+			}
+			row = append(row, captureModeLabel(mode))
+		}
+		rows = append(rows, row)
 	}
 	overview := [][]any{
 		{"季度", selection.Quarter}, {"来源筛选", sourceLabel(selection.Source)}, {"口径", "UTC，按唯一事件计数"},
@@ -260,6 +296,14 @@ func makeReport(selection ExportSelection, policies []RulePolicy, records []Reco
 	for _, policy := range policies {
 		appendixRows = append(appendixRows, []any{policy.Version, policy.Review, policy.Alert})
 	}
+	detailLast := "M1"
+	if version >= 2 {
+		appendixRows[4] = []any{"采集模式筛选", captureModeLabel(selection.CaptureMode)}
+		detailLast = "N1"
+		if err := book.SetColWidth(details, "N", "N", 18); err != nil {
+			return Artifact{}, err
+		}
+	}
 	for _, block := range []struct {
 		sheet string
 		data  [][]any
@@ -275,7 +319,7 @@ func makeReport(selection ExportSelection, policies []RulePolicy, records []Reco
 	}
 	for _, band := range []struct{ sheet, first, last string }{
 		{summary, "A4", "E4"}, {summary, fmt.Sprint("A", ruleHeader), fmt.Sprint("B", ruleHeader)},
-		{details, "A1", "M1"}, {appendix, "A6", "C6"},
+		{details, "A1", detailLast}, {appendix, "A6", "C6"},
 	} {
 		if err := book.SetCellStyle(band.sheet, band.first, band.last, header); err != nil {
 			return Artifact{}, err

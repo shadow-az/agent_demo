@@ -1,4 +1,4 @@
-version: demo-4
+version: demo-5
 common_ports: [53, 80, 123, 443]
 remote_control_ports: [3389, 5900]
 remote_control_processes: [mstsc.exe, anydesk.exe, teamviewer.exe]
@@ -13,6 +13,9 @@ doh_endpoints: []
 known_destinations:
   - 192.0.2.10:443
   - 192.0.2.30:3389
+allowlist: []
+denylist: []
+risk_library_path: ""
 rules:
   r01: {name: 非常规端口, score: 60}
   r02: {name: 代理与隧道, score: 70}

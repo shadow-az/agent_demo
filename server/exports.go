@@ -17,7 +17,7 @@ import (
 const (
 	quarterlyReport = "quarterly-report"
 	dailyRisk       = "outbound-risk-daily"
-	exportVersion   = 1
+	exportVersion   = 2
 )
 
 var dailyFields = []string{"date_utc", "environment", "source", "status", "event_count"}
@@ -29,6 +29,7 @@ type ExportSelection struct {
 	Source      string    `json:"source"`
 	Environment string    `json:"environment"`
 	Quarter     string    `json:"quarter,omitempty"`
+	CaptureMode string    `json:"capture_mode,omitempty"`
 }
 
 type RulePolicy struct {
@@ -91,19 +92,21 @@ func (s Store) export(ctx context.Context, operator, product string, selection E
 	defer tx.Rollback(ctx)
 
 	var records []Record
+	version := exportVersion
 	if originalID == nil {
 		records, err = listRecords(ctx, tx, Filter{
 			From: &selection.From, To: &selection.To, Source: selection.Source, Environment: selection.Environment,
+			RiskView: true, CaptureMode: selection.CaptureMode,
 		}, 0, nil, nil)
 	} else {
 		original, err := readExport(ctx, tx, *originalID)
 		if err != nil {
 			return ExportRun{}, err
 		}
-		if original.Version != exportVersion {
+		if original.Version < 1 || original.Version > exportVersion {
 			return ExportRun{}, errExportVersion
 		}
-		product, selection = original.Product, original.Selection
+		product, selection, version = original.Product, original.Selection, original.Version
 		records, err = queryRecords(ctx, tx, `SELECT e.payload, m.decision`+recordLineage+
 			` JOIN export_members m ON m.event_id = e.event_id
 			WHERE m.export_id = $1 ORDER BY e.ts_utc DESC, e.event_id DESC`, *originalID)
@@ -119,15 +122,15 @@ func (s Store) export(ctx context.Context, operator, product string, selection E
 	}
 
 	run := ExportRun{
-		Product: product, Version: exportVersion, ExportedAt: time.Now().UTC().Truncate(time.Microsecond),
+		Product: product, Version: version, ExportedAt: time.Now().UTC().Truncate(time.Microsecond),
 		Operator: operator, OperatorSource: "gateway_os_account", Selection: selection, Policies: policiesFor(records),
 		EventCount: len(records), ReproducedFrom: originalID,
 	}
 	var artifact Artifact
 	switch product {
 	case quarterlyReport:
-		run.Fields = reportFields
-		artifact, err = makeReport(selection, run.Policies, records)
+		run.Fields = reportFieldsFor(version)
+		artifact, err = makeReport(selection, run.Policies, records, version)
 	case dailyRisk:
 		run.Fields = map[string][]string{"csv": dailyFields}
 		artifact, err = makeDailyCSV(selection, records)

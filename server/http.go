@@ -39,6 +39,11 @@ func (a API) routes(consoleDir string) *http.ServeMux {
 	mux.HandleFunc("GET /v1/events", a.list)
 	mux.HandleFunc("GET /v1/events/summary", a.summary)
 	mux.HandleFunc("GET /v1/events/{id}", a.event)
+	mux.HandleFunc("PUT /v1/events/{id}/review", a.reviewEvent)
+	mux.HandleFunc("POST /v1/risk-library/exports", a.riskLibraryExport)
+	mux.HandleFunc("GET /v1/risk-library/exports/{id}/download", func(w http.ResponseWriter, r *http.Request) {
+		a.download(w, r, riskLibraryKind, "application/json")
+	})
 	mux.HandleFunc("POST /v1/events/{id}/evidence", a.evidence)
 	mux.HandleFunc("GET /v1/evidence/{id}/download", func(w http.ResponseWriter, r *http.Request) {
 		a.download(w, r, "evidence", "application/zip")
@@ -134,6 +139,17 @@ func (a API) ingested(w http.ResponseWriter, result BatchResult, err error) {
 func readFilter(params url.Values) (Filter, error) {
 	filter := Filter{Host: params.Get("host_id"), Source: params.Get("source"), Status: params.Get("status"), Environment: params.Get("environment")}
 	filter.CaptureMode, filter.PeerScope = params.Get("capture_mode"), params.Get("peer_scope")
+	filter.EventID = params.Get("event_id")
+	if filter.EventID != "" && !validID(filter.EventID) {
+		return filter, errors.New("事件 ID 无效")
+	}
+	switch params.Get("view") {
+	case "":
+	case "risk":
+		filter.RiskView = true
+	default:
+		return filter, errors.New("事件视图无效")
+	}
 	if filter.Host != "" && !validHost(filter.Host) {
 		return filter, errors.New("主机 ID 无效")
 	}
@@ -167,7 +183,7 @@ func readFilter(params url.Values) (Filter, error) {
 	switch filter.Status {
 	case "", "normal", "review", "alert":
 	case statusObserved:
-		if filter.CaptureMode != captureFull {
+		if filter.CaptureMode != captureFull || filter.RiskView {
 			return filter, errors.New("已观测状态仅适用于全机 TCP")
 		}
 	default:
@@ -285,6 +301,14 @@ func (a API) readEvent(w http.ResponseWriter, r *http.Request) (Record, bool) {
 
 func (a API) event(w http.ResponseWriter, r *http.Request) {
 	if record, ok := a.readEvent(w, r); ok {
+		if record.Source == sourceLive && record.Status != statusObserved {
+			review, err := readEventReview(r.Context(), a.store.pool, record.ID)
+			if err != nil {
+				serverError(w, err)
+				return
+			}
+			record.Review = review
+		}
 		writeJSON(w, http.StatusOK, record)
 	}
 }
@@ -310,6 +334,7 @@ func (a API) report(w http.ResponseWriter, r *http.Request) {
 		Quarter     string `json:"quarter"`
 		Source      string `json:"source"`
 		Environment string `json:"environment"`
+		CaptureMode string `json:"capture_mode"`
 	}
 	if err := decodeJSON(http.MaxBytesReader(w, r.Body, 4096), &request); err != nil {
 		apiError(w, http.StatusBadRequest, "报表请求格式无效")
@@ -321,7 +346,7 @@ func (a API) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.createExport(w, r, quarterlyReport, ExportSelection{
-		From: from, To: to, Source: request.Source, Environment: request.Environment, Quarter: request.Quarter,
+		From: from, To: to, Source: request.Source, Environment: request.Environment, Quarter: request.Quarter, CaptureMode: request.CaptureMode,
 	}, nil)
 }
 
@@ -331,6 +356,7 @@ func (a API) dailyExport(w http.ResponseWriter, r *http.Request) {
 		To          string `json:"to_date"`
 		Source      string `json:"source"`
 		Environment string `json:"environment"`
+		CaptureMode string `json:"capture_mode"`
 	}
 	if err := decodeJSON(http.MaxBytesReader(w, r.Body, 4096), &request); err != nil {
 		apiError(w, http.StatusBadRequest, "CSV 请求格式无效")
@@ -342,7 +368,7 @@ func (a API) dailyExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.createExport(w, r, dailyRisk, ExportSelection{
-		From: from, To: to, Source: request.Source, Environment: request.Environment,
+		From: from, To: to, Source: request.Source, Environment: request.Environment, CaptureMode: request.CaptureMode,
 	}, nil)
 }
 
@@ -376,6 +402,10 @@ func (a API) reproduce(w http.ResponseWriter, r *http.Request) {
 func (a API) createExport(w http.ResponseWriter, r *http.Request, product string, selection ExportSelection, originalID *string) {
 	if (selection.Source != "" && !validSource(selection.Source)) || !validEnvironment(selection.Environment) {
 		apiError(w, http.StatusBadRequest, "数据来源或采集环境无效")
+		return
+	}
+	if selection.CaptureMode != "" && selection.CaptureMode != captureTargeted && selection.CaptureMode != captureFull {
+		apiError(w, http.StatusBadRequest, "采集模式无效")
 		return
 	}
 	if a.operator == "" {

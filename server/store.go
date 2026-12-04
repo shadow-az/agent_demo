@@ -31,6 +31,12 @@ var contextSchema string
 //go:embed migrations/006_dns_windows.sql
 var dnsWindowsSchema string
 
+//go:embed migrations/007_full_assessment.sql
+var fullAssessmentSchema string
+
+//go:embed migrations/008_risk_library.sql
+var riskLibrarySchema string
+
 var errConflict = errors.New("相同 ID 已存在且内容不同")
 
 type Store struct {
@@ -50,7 +56,7 @@ func (s Store) migrate(ctx context.Context) error {
 		version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`); err != nil {
 		return err
 	}
-	for index, sql := range []string{schema, eventExportsSchema, fullTCPSchema, artifactAccessSchema, contextSchema, dnsWindowsSchema} {
+	for index, sql := range []string{schema, eventExportsSchema, fullTCPSchema, artifactAccessSchema, contextSchema, dnsWindowsSchema, fullAssessmentSchema, riskLibrarySchema} {
 		version := index + 1
 		var applied bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&applied); err != nil {
@@ -114,16 +120,28 @@ func (s Store) ingest(ctx context.Context, batch Batch, rules *RuleSet) (BatchRe
 		case err == nil:
 			if batch.Schema == 2 {
 				// Merge compatible observations in either delivery order. Identity, tuple and first timestamp are immutable.
-				tag, err := tx.Exec(ctx, `UPDATE events SET payload=jsonb_set(payload,'{tcp}',(payload->'tcp') || ($2::jsonb->'tcp'))
+				var merged Event
+				var status string
+				err := tx.QueryRow(ctx, `UPDATE events SET payload=jsonb_set(payload,'{tcp}',(payload->'tcp') || ($2::jsonb->'tcp'))
 					WHERE event_id=$1 AND capture_mode='full' AND payload ? 'tcp'
 					AND payload - 'tcp' = $2::jsonb - 'tcp'
 					AND NOT EXISTS (SELECT FROM jsonb_each(payload->'tcp') a JOIN jsonb_each($2::jsonb->'tcp') b USING(key) WHERE a.value <> b.value)
 					AND COALESCE((COALESCE(payload#>>'{tcp,opened_at}',$2::jsonb#>>'{tcp,opened_at}'))::timestamptz <=
-						(COALESCE(payload#>>'{tcp,closed_at}',$2::jsonb#>>'{tcp,closed_at}'))::timestamptz,true)`, event.ID, payload)
-				if err != nil {
+						(COALESCE(payload#>>'{tcp,closed_at}',$2::jsonb#>>'{tcp,closed_at}'))::timestamptz,true)
+					RETURNING payload, status`, event.ID, payload).Scan(&merged, &status)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return BatchResult{}, err
 				}
-				if tag.RowsAffected() == 1 {
+				if err == nil {
+					if status == statusObserved && merged.fullAssessmentExclusion() == "" {
+						decision, err := assessEvent(ctx, tx, merged, rules, captureFull, batch.ID)
+						if err != nil {
+							return BatchResult{}, err
+						}
+						if _, err = tx.Exec(ctx, `UPDATE events SET status=$2::jsonb->>'status', decision=$2 WHERE event_id=$1`, event.ID, decision); err != nil {
+							return BatchResult{}, err
+						}
+					}
 					result.Duplicates++
 					continue
 				}
@@ -141,36 +159,18 @@ func (s Store) ingest(ctx context.Context, batch Batch, rules *RuleSet) (BatchRe
 			mode = captureFull
 			scope := peerScope(destination)
 			addressScope = &scope
-		} else {
-			var seen bool
-			err = tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM events WHERE source = $1 AND host_id = $2
-				  AND destination_ip = $3 AND destination_port = $4 AND capture_mode = 'targeted'
-			)`, event.Source, event.Host, destination, int32(event.DestinationPort)).Scan(&seen)
-			if err != nil {
-				return BatchResult{}, err
-			}
-			event.dnsMatches, err = dnsCandidates(ctx, tx, event)
-			if err != nil {
-				return BatchResult{}, err
-			}
-			if _, enabled := rules.Rules["r05"]; enabled {
-				event.dnsRisk, err = assessDNSRisk(ctx, tx, event, rules.doh)
-				if err != nil {
-					return BatchResult{}, err
-				}
-			}
-			assessment = rules.evaluate(event, seen)
 		}
-		decision, err := json.Marshal(assessment)
-		if err != nil {
-			return BatchResult{}, err
+		if mode == captureTargeted || event.fullAssessmentExclusion() == "" {
+			assessment, err = assessEvent(ctx, tx, event, rules, mode, batch.ID)
+			if err != nil {
+				return BatchResult{}, err
+			}
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO events
 			(event_id, host_id, ts_utc, destination_ip, destination_port, source, status, payload, decision,
 			 environment, batch_id, pid, process_path, source_ip, source_port, protocol, capture_mode, peer_scope)
 			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb->>'status', $8, $7, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-			event.ID, event.Host, event.Time, destination, int32(event.DestinationPort), event.Source, decision, payload,
+			event.ID, event.Host, event.Time, destination, int32(event.DestinationPort), event.Source, assessment, payload,
 			environmentDemo, batch.ID, int64(event.PID), event.Process, netip.MustParseAddr(event.SourceIP), int32(event.SourcePort), event.Protocol,
 			mode, addressScope)
 		if err != nil {
@@ -184,31 +184,76 @@ func (s Store) ingest(ctx context.Context, batch Batch, rules *RuleSet) (BatchRe
 	return result, nil
 }
 
+func assessEvent(ctx context.Context, db queries, event Event, rules *RuleSet, mode, batchID string) (Decision, error) {
+	var seen bool
+	err := db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM events WHERE source = $1 AND host_id = $2
+		  AND destination_ip = $3 AND destination_port = $4 AND capture_mode = $5 AND status <> 'observed'
+	)`, event.Source, event.Host, netip.MustParseAddr(event.DestinationIP), int32(event.DestinationPort), mode).Scan(&seen)
+	if err != nil {
+		return Decision{}, err
+	}
+	if mode == captureFull {
+		event.Time = *event.TCP.Opened
+	}
+	event.dnsMatches, err = dnsCandidates(ctx, db, event)
+	if err != nil {
+		return Decision{}, err
+	}
+	if _, enabled := rules.Rules["r05"]; enabled {
+		event.dnsRisk, err = assessDNSRisk(ctx, db, event, rules.doh)
+		if err != nil {
+			return Decision{}, err
+		}
+	}
+	decision := rules.evaluate(event, seen)
+	if mode == captureFull {
+		decision.AssessmentBatch = batchID
+	}
+	return decision, nil
+}
+
 type Filter struct {
 	From, To                          *time.Time
 	Host, Source, Status, Environment string
 	CaptureMode, PeerScope            string
-	PID                               int64 `json:",omitempty"`
+	PID                               int64  `json:",omitempty"`
+	RiskView                          bool   `json:",omitempty"`
+	EventID                           string `json:",omitempty"`
 }
 
 const eventFilters = `($1::timestamptz IS NULL OR e.ts_utc >= $1)
 	AND ($2::timestamptz IS NULL OR e.ts_utc < $2)
 	AND ($3 = '' OR e.host_id = $3) AND ($4 = '' OR e.source = $4)
 	AND ($5 = '' OR e.environment = $5)
-	AND e.capture_mode = COALESCE(NULLIF($6, ''), 'targeted')
+	AND (($6 <> '' AND e.capture_mode = $6) OR ($6 = '' AND ($9::boolean OR e.capture_mode = 'targeted')))
 	AND ($7 = '' OR e.peer_scope = $7)
-	AND ($8::bigint = 0 OR e.pid = $8)`
+	AND ($8::bigint = 0 OR e.pid = $8)
+	AND (NOT $9 OR e.status IN ('normal', 'review', 'alert'))
+	AND ($10 = '' OR e.event_id = $10)`
 
 func (f Filter) eventArgs() []any {
-	return []any{f.From, f.To, f.Host, f.Source, f.Environment, f.CaptureMode, f.PeerScope, f.PID}
+	return []any{f.From, f.To, f.Host, f.Source, f.Environment, f.CaptureMode, f.PeerScope, f.PID, f.RiskView, f.EventID}
 }
 
 func (s Store) summary(ctx context.Context, filter Filter) (map[string]int64, error) {
 	args := filter.eventArgs()
-	if filter.CaptureMode == captureFull {
-		var observed int64
-		err := s.pool.QueryRow(ctx, `SELECT count(*) FROM events e WHERE `+eventFilters, args...).Scan(&observed)
-		return map[string]int64{statusObserved: observed}, err
+	if filter.CaptureMode == captureFull && !filter.RiskView {
+		rows, err := s.pool.Query(ctx, `SELECT status, count(*) FROM events e WHERE `+eventFilters+` GROUP BY status`, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		counts := map[string]int64{statusObserved: 0}
+		for rows.Next() {
+			var status string
+			var count int64
+			if err := rows.Scan(&status, &count); err != nil {
+				return nil, err
+			}
+			counts[status] = count
+		}
+		return counts, rows.Err()
 	}
 	var normal, review, alert int64
 	err := s.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status = 'normal'),
@@ -231,13 +276,13 @@ const recordLineage = `, e.environment, COALESCE(e.peer_scope, ''),
 const selectRecord = `SELECT e.payload, e.decision` + recordLineage
 
 func listRecords(ctx context.Context, db queries, filter Filter, offset int64, limit *int, after *eventCursor) ([]Record, error) {
-	sql := selectRecord + ` WHERE ` + eventFilters + ` AND ($9 = '' OR e.status = $9)`
+	sql := selectRecord + ` WHERE ` + eventFilters + ` AND ($11 = '' OR e.status = $11)`
 	args := append(filter.eventArgs(), filter.Status, limit, offset)
 	if after != nil {
-		sql += ` AND (e.ts_utc, e.event_id) < ($12::timestamptz, $13::text)`
+		sql += ` AND (e.ts_utc, e.event_id) < ($14::timestamptz, $15::text)`
 		args = append(args, after.At, after.ID)
 	}
-	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $10 OFFSET $11`, args...)
+	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $12 OFFSET $13`, args...)
 }
 
 func queryRecords(ctx context.Context, db queries, sql string, args ...any) ([]Record, error) {
@@ -250,7 +295,7 @@ func queryRecords(ctx context.Context, db queries, sql string, args ...any) ([]R
 
 func (s Store) event(ctx context.Context, id string) (Record, error) {
 	record, err := scanRecord(s.pool.QueryRow(ctx, selectRecord+` WHERE e.event_id = $1`, id))
-	if err == nil && record.CaptureMode == captureFull && record.Direction != "inbound" {
+	if err == nil && record.CaptureMode == captureFull && record.Status == statusObserved && record.Direction != "inbound" {
 		var matches []DNSAssociation
 		matches, err = dnsCandidates(ctx, s.pool, record.Event)
 		record.attachDNS(matches)
@@ -260,7 +305,9 @@ func (s Store) event(ctx context.Context, id string) (Record, error) {
 
 func scanRecord(row pgx.Row) (Record, error) {
 	var record Record
-	err := row.Scan(&record.Event, &record.Decision, &record.Environment, &record.PeerScope, &record.Batch)
+	if err := row.Scan(&record.Event, &record.Decision, &record.Environment, &record.PeerScope, &record.Batch); err != nil {
+		return Record{}, err
+	}
 	if record.CaptureMode == captureFull {
 		record.Direction = "unknown"
 		if record.TCP != nil {
@@ -271,13 +318,19 @@ func scanRecord(row pgx.Row) (Record, error) {
 				record.Direction = "inbound"
 			}
 		}
+		if record.Status == statusObserved {
+			record.AssessmentExclusion = record.Event.fullAssessmentExclusion()
+			if record.AssessmentExclusion == "" {
+				record.AssessmentExclusion = "historical"
+			}
+		}
 	} else if record.Thresholds == (Thresholds{}) {
 		record.Thresholds = Thresholds{Review: 40, Alert: 70}
 	}
 	if record.Batch != nil {
 		record.Batch.ReceivedAt = record.Batch.ReceivedAt.UTC()
 	}
-	return record, err
+	return record, nil
 }
 
 func (s Store) saveArtifact(ctx context.Context, artifact Artifact) (Artifact, error) {
@@ -285,14 +338,14 @@ func (s Store) saveArtifact(ctx context.Context, artifact Artifact) (Artifact, e
 }
 
 func saveArtifact(ctx context.Context, db queries, artifact Artifact) (Artifact, error) {
-	row := db.QueryRow(ctx, `INSERT INTO artifacts (id, kind, event_id, filename, sha256, content)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (event_id) WHERE kind = 'evidence' DO NOTHING
+	row := db.QueryRow(ctx, `INSERT INTO artifacts (id, kind, event_id, filename, sha256, content, observation_only)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (event_id, observation_only) WHERE kind = 'evidence' DO NOTHING
 		RETURNING id, filename, sha256`,
-		artifact.ID, artifact.Kind, artifact.EventID, artifact.Filename, artifact.SHA256, artifact.Content)
+		artifact.ID, artifact.Kind, artifact.EventID, artifact.Filename, artifact.SHA256, artifact.Content, artifact.ObservationOnly)
 	err := row.Scan(&artifact.ID, &artifact.Filename, &artifact.SHA256)
 	if errors.Is(err, pgx.ErrNoRows) && artifact.EventID != nil {
-		err = db.QueryRow(ctx, `SELECT id, filename, sha256, content FROM artifacts WHERE event_id = $1 AND kind = 'evidence'`, *artifact.EventID).
+		err = db.QueryRow(ctx, `SELECT id, filename, sha256, content FROM artifacts WHERE event_id = $1 AND kind = 'evidence' AND observation_only = $2`, *artifact.EventID, artifact.ObservationOnly).
 			Scan(&artifact.ID, &artifact.Filename, &artifact.SHA256, &artifact.Content)
 	}
 	return artifact, err

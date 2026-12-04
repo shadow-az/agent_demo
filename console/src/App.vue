@@ -2,8 +2,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
-  ArrowLeft, ArrowRight, Connection, DataLine, Document, Download, Filter,
-  Monitor, Refresh, Search, Warning,
+  ArrowLeft, ArrowRight, Box, CircleCheck, Connection, DataLine, Document, Download, Filter,
+  Grid, House, Minus, Monitor, Refresh, Search, User, Warning,
 } from '@element-plus/icons-vue'
 import ContextTable from './ContextTable.vue'
 
@@ -22,6 +22,11 @@ const environments = [
   { value: 'demo', label: '演示' },
   { value: 'unknown', label: '历史未知' },
 ]
+const captureModes = [
+  { value: '', label: '全部采集模式' },
+  { value: 'full', label: '全机出站' },
+  { value: 'targeted', label: '固定目标' },
+]
 const peerScopes = [
   { value: '', label: '全部范围' },
   { value: 'loopback', label: '回环' },
@@ -34,35 +39,65 @@ const observationKinds = [
   { value: 'udp_endpoint', label: 'UDP 本地端点', search: '本地 IP 或端口', placeholder: '例如 5353 或 127.0.0.1' },
   { value: 'asset', label: '资产快照', search: '资产关键词', placeholder: '例如软件名、进程名或用户名' },
 ]
-const assetCategories = [
-  { value: '', label: '全部类别' },
-  { value: 'process', label: '进程' },
-  { value: 'login', label: '登录' },
-  { value: 'device', label: 'USB 设备' },
-  { value: 'software', label: '软件' },
-]
+const contextChoices = {
+  dns: {
+    question: '这次域名查询拿到 IP 了吗？',
+    help: '这里记录 Windows 查过哪些域名。要确认是否连上目的地址，可以去看 TCP 连接。',
+    choices: [
+      { value: '', label: '全部查询', note: '浏览所有域名查询', icon: Search },
+      { value: 'answered', label: '拿到 IP', note: '查询成功并采集到 IP', icon: CircleCheck },
+      { value: 'no_ip', label: '成功但没有 IP', note: '查询成功，采集结果中没有 IP', icon: Minus },
+      { value: 'failed', label: '查询失败', note: '域名不存在、参数无效等', icon: Warning },
+    ],
+  },
+  udp_endpoint: {
+    question: '这个 UDP 端口绑定在什么地址上？',
+    help: '这里记录程序在本机占用的端口。对端和实际收发情况需要结合其他记录。',
+    choices: [
+      { value: '', label: '全部端口', note: '浏览所有本地绑定记录', icon: Connection },
+      { value: 'any_address', label: '任意本机地址', note: '绑定到 0.0.0.0 或 :: 等通配地址', icon: Grid },
+      { value: 'loopback', label: '本机回环地址', note: '例如 127.0.0.1 和 ::1', icon: House },
+      { value: 'specific', label: '指定本机地址', note: '绑定到一个具体的本机 IP', icon: Monitor },
+    ],
+  },
+  asset: {
+    question: '这台电脑盘点到了什么？',
+    help: '每条记录代表一次采样中的一个项目。采样时间和应用启动或账号登录的时间分别显示。',
+    choices: [
+      { value: 'process', label: '运行进程', note: '采样时正在运行的程序', icon: Monitor },
+      { value: 'login', label: '登录会话', note: '系统当时记录的账号会话', icon: User },
+      { value: 'device', label: 'USB 设备', note: '系统 USB 驱动关联的设备', icon: Connection },
+      { value: 'software', label: '已安装软件', note: '系统安装清单中的软件', icon: Box },
+    ],
+  },
+}
 const urlParams = new URLSearchParams(window.location.search)
 const fullView = urlParams.get('capture_mode') === 'full'
 const initialKind = observationKinds.find(item => item.value === urlParams.get('tab'))?.value ?? 'tcp'
 const activeKind = ref(initialKind)
 const observation = computed(() => observationKinds.find(item => item.value === activeKind.value))
 const contextView = computed(() => fullView && activeKind.value !== 'tcp')
+const contextChoice = computed(() => contextChoices[activeKind.value])
+const contextGroup = ref(contextChoices[initialKind]?.choices[0].value ?? '')
+const advancedContext = ref(false)
 const keyword = ref('')
 const pid = ref('')
-const assetCategory = ref('')
 const events = ref([])
 const counts = ref(null)
 const source = ref('')
+const captureMode = ref(!fullView && urlParams.get('mode') === 'full' ? 'full' : '')
+const eventID = ref(!fullView ? (urlParams.get('event_id') ?? '') : '')
 const status = ref('')
 const host = ref('')
 const today = new Date()
 const firstDay = new Date(Date.UTC(today.getUTCFullYear(), 3 * Math.floor(today.getUTCMonth() / 3), 1))
-const fromDate = ref(localParts(firstDay)[0])
-const toDate = ref(localParts(today)[0])
+const linkedDay = /^\d{4}-\d{2}-\d{2}$/.test(urlParams.get('day') ?? '') ? urlParams.get('day') : ''
+const fromDate = ref(linkedDay || localParts(firstDay)[0])
+const toDate = ref(linkedDay || localParts(today)[0])
 const dateBasis = ref('local')
 const environment = ref('')
 const peerScope = ref('')
-const applied = ref({ host: '', from: fromDate.value, to: toDate.value, dateBasis: 'local', pid: '', keyword: '', category: '' })
+const applied = ref({ host: '', from: fromDate.value, to: toDate.value, dateBasis: 'local', pid: '', keyword: '', eventID: eventID.value })
 const page = ref(1)
 let pageCursors = ['']
 let nextCursor = ''
@@ -76,6 +111,14 @@ const detailBusy = ref(false)
 const detailError = ref('')
 const evidence = ref(null)
 const evidenceBusy = ref(false)
+const reviewLabels = { risk: '确认有风险', trusted: '确认可信', uncertain: '证据不足' }
+const policyLabels = { allowlist: '白名单', denylist: '黑名单', risk_library: '风险样本库' }
+const reviewEditor = ref(false)
+const reviewVerdict = ref('')
+const reviewNote = ref('')
+const reviewBusy = ref(false)
+const libraryBusy = ref(false)
+const libraryNotice = ref(null)
 const exportOpen = ref(false)
 const exportMode = ref('report')
 const exportBusy = ref(false)
@@ -96,6 +139,7 @@ const csvFrom = ref(new Date(Date.UTC(reportYear.value, (reportQuarter.value - 1
 const csvTo = ref(now.toISOString().slice(0, 10))
 const exportSource = ref('')
 const exportEnvironment = ref('')
+const exportCaptureMode = ref('')
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 const total = computed(() => counts.value ? Object.values(counts.value).reduce((sum, count) => sum + count, 0) : null)
 let request
@@ -123,7 +167,7 @@ function dayBoundary(value, offset, basis) {
 
 function queryParams() {
   const query = new URLSearchParams()
-  const { host: hostID, from, to, dateBasis: basis, pid: processId, keyword: term, category } = applied.value
+  const { host: hostID, from, to, dateBasis: basis, pid: processId, keyword: term, eventID: id } = applied.value
   if (hostID) query.set('host_id', hostID)
   if (from) query.set('from', dayBoundary(from, 0, basis))
   if (to) query.set('to', dayBoundary(to, 1, basis))
@@ -131,10 +175,15 @@ function queryParams() {
   if (contextView.value) {
     query.set('kind', activeKind.value)
     if (term) query.set('q', term)
-    if (category) query.set('asset_category', category)
+    if (contextGroup.value) query.set(activeKind.value === 'asset' ? 'asset_category' : 'group', contextGroup.value)
   } else {
     query.set('pagination', 'cursor')
     if (fullView) query.set('capture_mode', 'full')
+    else {
+      query.set('view', 'risk')
+      if (captureMode.value) query.set('capture_mode', captureMode.value)
+      if (id) query.set('event_id', id)
+    }
     if (fullView && peerScope.value) query.set('peer_scope', peerScope.value)
     if (source.value) query.set('source', source.value)
     if (environment.value) query.set('environment', environment.value)
@@ -193,7 +242,8 @@ function refreshFirstPage() {
 function applyFilters() {
   applied.value = {
     host: host.value.trim(), from: fromDate.value, to: toDate.value, dateBasis: dateBasis.value,
-    pid: pid.value.trim(), keyword: keyword.value.trim(), category: assetCategory.value,
+    pid: pid.value.trim(), keyword: keyword.value.trim(),
+    eventID: eventID.value.trim().toUpperCase(),
   }
   refreshFirstPage()
 }
@@ -203,14 +253,20 @@ function selectObservation(kind) {
   activeKind.value = kind
   keyword.value = ''
   pid.value = ''
-  assetCategory.value = ''
+  contextGroup.value = contextChoices[kind]?.choices[0].value ?? ''
   problem.value = ''
   lastUpdated.value = null
-  applied.value = { ...applied.value, pid: '', keyword: '', category: '' }
+  applied.value = { ...applied.value, pid: '', keyword: '' }
   const url = new URL(window.location.href)
   url.searchParams.set('tab', kind)
   window.history.replaceState(null, '', url)
   refreshFirstPage()
+}
+
+function selectContextGroup(group) {
+  if (contextGroup.value === group) return
+  contextGroup.value = group
+  applyFilters()
 }
 
 function moveTab(event, index) {
@@ -238,6 +294,7 @@ function filterToday() {
 
 function filterHost(hostID) {
   host.value = hostID
+  if (contextView.value) advancedContext.value = true
   applyFilters()
 }
 
@@ -268,6 +325,15 @@ function sourceName(value) {
   return sources.find(item => item.value === value)?.label ?? value
 }
 
+function captureModeName(value) {
+  return captureModes.find(item => item.value === value)?.label ?? '固定目标'
+}
+
+function riskEventLink(row) {
+  const query = new URLSearchParams({ mode: 'full', event_id: row.event_id, day: localParts(row.ts_utc)[0] })
+  return '/?' + query + '#events'
+}
+
 function stateName(value) {
   if (value === 'observed') return '已观测'
   return states.find(item => item.value === value)?.label ?? value
@@ -275,6 +341,14 @@ function stateName(value) {
 
 function directionName(value) {
   return { inbound: '入站', outbound: '出站' }[value] || '方向未知'
+}
+const assessmentExclusions = {
+  missing_connect: ['缺少出站依据', '这条记录缺少 Windows ETW 的连接建立事件。连接表快照能看到连接，但无法单独确定是哪一端发起的。'],
+  inbound: ['入站连接', 'Windows ETW 记录到本机接受了连接。全机规则当前只判定由本机发起的 TCP 连接。'],
+  loopback: ['回环连接', '这条连接在本机内部回环。它留在终端观测，全机外联判定排除了回环地址。'],
+  same_address: ['本端和对端 IP 相同', '两端 IP 相同，属于全机外联判定排除的地址范围。'],
+  address_scope: ['地址范围未纳入', '全机规则判定要求两端都是有效的单播地址，并排除链路本地、未指定等地址。'],
+  historical: ['历史记录未补判', '这条记录已有出站依据，目前仍保留升级前的观测状态。系统上线时没有批量补判这类历史记录。'],
 }
 function channelName(row) {
   const etw = row.tcp?.opened_at || row.tcp?.closed_at
@@ -316,6 +390,7 @@ async function showEvent(row) {
   detailBusy.value = true
   detailError.value = ''
   evidence.value = null
+  reviewEditor.value = false
   try {
     const record = await api('/v1/events/' + row.event_id, { signal: controller.signal })
     if (!controller.signal.aborted) detail.value = record
@@ -351,10 +426,51 @@ async function copyHash() {
   }
 }
 
+function openReview() {
+  reviewVerdict.value = detail.value.review?.verdict ?? ''
+  reviewNote.value = detail.value.review?.note ?? ''
+  reviewEditor.value = true
+}
+
+async function saveEventReview() {
+  const record = detail.value
+  reviewBusy.value = true
+  try {
+    const review = await api('/v1/events/' + record.event_id + '/review', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: reviewVerdict.value, note: reviewNote.value.trim(), previous_revision: record.review?.revision ?? 0 }),
+    })
+    if (detail.value?.event_id === record.event_id) {
+      detail.value = { ...detail.value, review }
+      reviewEditor.value = false
+    }
+  } catch (error) {
+    ElMessage.error(error.message)
+  } finally {
+    reviewBusy.value = false
+  }
+}
+
+async function exportRiskLibrary() {
+  libraryBusy.value = true
+  try {
+    const result = await api('/v1/risk-library/exports', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    })
+    libraryNotice.value = result
+    downloadArtifact(result.download_url)
+  } catch (error) {
+    ElMessage.error(error.message)
+  } finally {
+    libraryBusy.value = false
+  }
+}
+
 function openExport(mode) {
   exportMode.value = mode
   exportSource.value = source.value
   exportEnvironment.value = environment.value
+  exportCaptureMode.value = captureMode.value
   exportOpen.value = true
 }
 
@@ -370,7 +486,7 @@ function downloadArtifact(url) {
 async function createExport() {
   exportBusy.value = true
   try {
-    const body = { source: exportSource.value, environment: exportEnvironment.value }
+    const body = { source: exportSource.value, environment: exportEnvironment.value, capture_mode: exportCaptureMode.value }
     const isReport = exportMode.value === 'report'
     if (isReport) body.quarter = reportYear.value + '-Q' + reportQuarter.value
     else Object.assign(body, { from_date: csvFrom.value, to_date: csvTo.value })
@@ -475,13 +591,19 @@ onUnmounted(() => {
         </div>
         <div v-if="!fullView" class="page-actions">
           <el-button :icon="Document" @click="openExport('report')">导出季度报告</el-button>
-          <el-button type="primary" :icon="Download" @click="openExport('csv')">导出风险 CSV</el-button>
+          <el-button :icon="Download" @click="openExport('csv')">导出风险 CSV</el-button>
+          <el-button type="primary" :icon="Download" :loading="libraryBusy" @click="exportRiskLibrary">导出风险样本库</el-button>
         </div>
       </header>
 
       <div v-if="exportNotice" class="export-notice">
         <p role="status">{{ productName(exportNotice.product_code) }}已就绪，统计 {{ exportNotice.event_count }} 条事件</p>
         <el-button link type="primary" @click="showAudit(exportNotice.export_id)">查看交付记录</el-button>
+      </div>
+      <div v-if="libraryNotice" class="export-notice">
+        <p role="status">风险样本库已就绪，{{ libraryNotice.sample_count }} 条已确认风险，{{ libraryNotice.matchable_count }} 条可用于匹配</p>
+        <a class="el-button is-link el-button--primary" :href="libraryNotice.download_url">再次下载</a>
+        <el-button link type="primary" @click="showAccess(libraryNotice.id)">访问记录</el-button>
       </div>
 
       <section v-if="!fullView" class="metrics" aria-label="当前时间与来源下的事件统计">
@@ -519,9 +641,36 @@ onUnmounted(() => {
             :class="{ chosen: source === item.value }" @click="selectSource(item.value)">{{ item.label }}</button>
         </div>
 
-        <form class="filters" :class="{ 'observation-filters': fullView }" @submit.prevent="applyFilters">
-          <label class="host-filter">主机
+        <section v-if="contextView" class="observation-choices" :aria-label="contextChoice.question">
+          <div class="observation-choice-heading">
+            <h3>{{ contextChoice.question }}</h3>
+            <el-button v-if="activeKind === 'asset'" link type="primary" :aria-pressed="contextGroup === ''" @click="selectContextGroup('')">全部资产</el-button>
+          </div>
+          <p>{{ contextChoice.help }}</p>
+          <div class="observation-choice-grid" role="group" :aria-label="observation.label + '分组'">
+            <button v-for="item in contextChoice.choices" :key="item.value" class="observation-choice"
+              :class="{ 'is-selected': contextGroup === item.value }" type="button"
+              :aria-pressed="contextGroup === item.value" @click="selectContextGroup(item.value)">
+              <component :is="item.icon" aria-hidden="true" />
+              <span><strong>{{ item.label }}</strong><small>{{ item.note }}</small></span>
+            </button>
+          </div>
+        </section>
+        <form class="filters" :class="{ 'observation-filters': fullView, 'context-filters': contextView }" @submit.prevent="applyFilters">
+          <label v-if="contextView" class="observation-keyword">{{ observation.search }}
+            <el-input v-model="keyword" :aria-label="observation.search" :placeholder="observation.placeholder"
+              maxlength="255" clearable @clear="applyFilters" />
+          </label>
+          <label v-show="!contextView || advancedContext" class="host-filter">主机
             <el-input v-model="host" :prefix-icon="Search" placeholder="输入主机 ID" aria-label="主机" clearable @clear="applyFilters" />
+          </label>
+          <label v-if="!fullView" class="status-filter">采集模式
+            <el-select v-model="captureMode" :empty-values="[null, undefined]" aria-label="事件采集模式" @change="applyFilters">
+              <el-option v-for="item in captureModes" :key="item.value" :value="item.value" :label="item.label" />
+            </el-select>
+          </label>
+          <label v-if="!fullView" class="host-filter">事件 ID
+            <el-input v-model="eventID" placeholder="输入完整事件 ID" aria-label="事件 ID" maxlength="26" clearable @clear="applyFilters" />
           </label>
           <label v-if="!fullView" class="status-filter">状态
             <el-select v-model="status" :empty-values="[null, undefined]" aria-label="状态" @change="applyFilters">
@@ -539,7 +688,7 @@ onUnmounted(() => {
               <el-option v-for="item in environments" :key="item.value" :label="item.label" :value="item.value" />
             </el-select>
           </label>
-          <label class="status-filter">日期口径
+          <label v-show="!contextView || advancedContext" class="status-filter">日期口径
             <el-select v-model="dateBasis" aria-label="日期口径" @change="applyFilters">
               <el-option label="本地时间" value="local" />
               <el-option label="UTC" value="utc" />
@@ -551,36 +700,36 @@ onUnmounted(() => {
             <span>至</span>
             <input v-model="toDate" type="date" aria-label="结束日期" :min="fromDate || undefined">
           </fieldset>
-          <label v-if="fullView" class="pid-filter">PID
-            <el-input v-model="pid" aria-label="PID" placeholder="进程编号" inputmode="numeric" maxlength="10" clearable @clear="applyFilters" />
-          </label>
-          <label v-if="contextView" class="observation-keyword">{{ observation.search }}
-            <el-input v-model="keyword" :aria-label="observation.search" :placeholder="observation.placeholder"
-              maxlength="255" clearable @clear="applyFilters" />
-          </label>
-          <label v-if="contextView && activeKind === 'asset'" class="status-filter">资产类别
-            <el-select v-model="assetCategory" aria-label="资产类别" :empty-values="[null, undefined]" @change="applyFilters">
-              <el-option v-for="item in assetCategories" :key="item.value" :label="item.label" :value="item.value" />
-            </el-select>
+          <label v-if="fullView" v-show="!contextView || advancedContext" class="pid-filter">进程编号（PID）
+            <el-input v-model="pid" aria-label="PID" placeholder="输入编号" inputmode="numeric" maxlength="10" clearable @clear="applyFilters" />
           </label>
           <div class="filter-actions">
             <el-button v-if="fullView" @click="filterToday">今天</el-button>
             <el-button native-type="submit" type="primary" :icon="Filter">筛选</el-button>
+            <el-button v-if="contextView" type="primary" link :aria-expanded="advancedContext" @click="advancedContext = !advancedContext">
+              {{ advancedContext ? '收起更多筛选' : '更多筛选' }}
+            </el-button>
           </div>
+          <p v-if="contextView && !advancedContext && (applied.host || applied.pid)" class="context-active-filters">
+            <span v-if="applied.host">主机 {{ shortHost(applied.host) }}</span><span v-if="applied.pid">进程编号 {{ applied.pid }}</span>
+          </p>
         </form>
 
         <div :id="fullView ? 'observation-panel' : undefined" :role="fullView ? 'tabpanel' : undefined"
           :aria-labelledby="fullView ? 'tab-' + activeKind : undefined" :aria-busy="loading">
-        <details v-if="fullView" :key="activeKind" class="field-guide">
+        <details v-if="fullView && !contextView" class="field-guide">
           <summary>字段说明</summary>
-          <p>主机是终端标识，点击可筛选这台主机。PID 是 Windows 为运行中的进程分配的编号，进程退出后编号可能被其他进程使用。</p>
-          <p v-if="activeKind === 'tcp'">本端是本机套接字，对端是另一端。方向依据来自 ETW 观测到的连接建立事件。仅从快照看到的连接可能显示方向未知。</p>
-          <p v-else-if="activeKind === 'dns'">A 查询请求 IPv4 地址，AAAA 查询请求 IPv6 地址。状态来自 Windows DNS 客户端，IP 答案是采集到的地址。查询完成和建立 TCP 连接属于两条独立记录。</p>
-          <p v-else-if="activeKind === 'udp_endpoint'">每条记录是采样时绑定的本地端点。<code>::</code> 表示任意本机 IPv6 地址，<code>0.0.0.0</code> 表示任意本机 IPv4 地址。范围 ID 用于区分 IPv6 本地接口。远端和方向超出当前采集范围。</p>
-          <p v-else>每条记录是一项采样时看到的资产。软件条目来自已安装清单，进程条目才有 PID。登录和 USB 设备各自显示对应的属性。</p>
+          <dl class="field-explanations">
+            <div><dt>本地时间</dt><dd>采集器第一次看到该连接的时间。TCP 详情中的建立时间来自 Windows ETW，两者可能不同。</dd></div>
+            <div><dt>进程与 PID</dt><dd>进程是使用该连接的程序。PID 是 Windows 分配的临时编号，进程退出后可能被复用。</dd></div>
+            <div><dt>主机</dt><dd>采集终端的标识。点击可筛选同一台电脑。</dd></div>
+            <div><dt>本端与对端</dt><dd>本端是这台电脑的 IP 和端口，对端是另一侧的 IP 和端口。连接方向取决于谁发起了连接。</dd></div>
+            <div><dt>方向依据</dt><dd>Windows ETW 的 Connect 表示本机发起连接，Accept 表示本机接受连接。仅有快照时可能显示方向未知。</dd></div>
+            <div><dt>已观测与判定</dt><dd>「已观测」表示已保存连接事实。分值和「普通」「待研判」「预警」表示已经完成规则判定，可以用相同事件 ID 在「连接事件」查询。</dd></div>
+          </dl>
         </details>
         <div v-if="problem" class="request-error" role="alert">{{ problem }}</div>
-        <ContextTable v-if="contextView" :key="activeKind" :kind="activeKind" :label="observation.label" :rows="events"
+        <ContextTable v-if="contextView" :key="activeKind" :kind="activeKind" :label="observation.label" :group="contextGroup" :rows="events"
           :loading="loading" :local-parts="localParts" :short-host="shortHost" @filter-host="filterHost" />
         <template v-else>
         <el-table :data="events" row-key="event_id" class="events-table" @row-click="showEvent">
@@ -617,14 +766,14 @@ onUnmounted(() => {
           <el-table-column v-if="!fullView" label="来源" width="103">
             <template #default="{ row }">
               <span class="source-label" :class="row.source">{{ sourceName(row.source) }}</span>
-              <div class="cell-secondary">{{ environmentName(row.environment) }}</div>
+              <div class="cell-secondary">{{ captureModeName(row.capture_mode) }} · {{ environmentName(row.environment) }}</div>
             </template>
           </el-table-column>
           <el-table-column :label="fullView ? '状态' : '判定'" width="123">
             <template #default="{ row }">
               <span class="state-label" :class="row.status"><i></i>{{ stateName(row.status) }}</span>
               <span v-if="!fullView" class="score">{{ row.score }} 分</span>
-              <div v-else class="cell-secondary">{{ directionName(row.direction) }}</div>
+              <div v-else class="cell-secondary">{{ assessmentExclusions[row.assessment_exclusion]?.[0] || directionName(row.direction) }}</div>
             </template>
           </el-table-column>
           <el-table-column label="" width="66">
@@ -644,10 +793,10 @@ onUnmounted(() => {
             <span v-if="fullView" class="mobile-event-target mono">本端 {{ endpoint(row.src_ip, row.src_port, row.src_scope_id) }}</span>
             <span class="mobile-event-target mono">{{ fullView ? '对端 ' : '' }}{{ endpoint(row.dst_ip, row.dst_port, row.dst_scope_id) }}</span>
             <span v-if="fullView" class="cell-secondary process-path">PID {{ row.pid }} · {{ row.process_path || '进程路径不可用' }}</span>
-            <span v-if="fullView" class="cell-secondary">{{ peerScopeName(row.peer_scope) }} · {{ directionName(row.direction) }}</span>
+            <span v-if="fullView" class="cell-secondary">{{ peerScopeName(row.peer_scope) }} · {{ assessmentExclusions[row.assessment_exclusion]?.[0] || directionName(row.direction) }}</span>
             <span class="mobile-event-meta">
               <span class="source-label" :class="row.source">{{ sourceName(row.source) }}</span>
-              <span>{{ environmentName(row.environment) }} · <span :title="row.host_id">{{ shortHost(row.host_id) }}</span> · <time :datetime="row.ts_utc">{{ localParts(row.ts_utc).join(' ') }}</time></span>
+              <span>{{ fullView ? '' : captureModeName(row.capture_mode) + ' · ' }}{{ environmentName(row.environment) }} · <span :title="row.host_id">{{ shortHost(row.host_id) }}</span> · <time :datetime="row.ts_utc">{{ localParts(row.ts_utc).join(' ') }}</time></span>
             </span>
           </button>
           <el-empty v-if="!events.length" :image-size="68" :description="loading ? '正在读取连接记录' : '当前筛选范围没有连接记录'" />
@@ -669,10 +818,10 @@ onUnmounted(() => {
       <article v-if="detail" class="detail">
         <div class="detail-title">
           <div>
-            <span class="source-label" :class="detail.source">{{ sourceName(detail.source) }}</span>
+            <span class="source-label" :class="detail.source">{{ sourceName(detail.source) }} · {{ captureModeName(detail.capture_mode) }}</span>
             <h2>{{ processName(detail.process_path) }}</h2>
           </div>
-          <span class="state-label" :class="detail.status"><i></i>{{ stateName(detail.status) }}<template v-if="detail.capture_mode !== 'full'"> · {{ detail.score }} 分</template></span>
+          <span class="state-label" :class="detail.status"><i></i>{{ stateName(detail.status) }}<template v-if="detail.status !== 'observed'"> · {{ detail.score }} 分</template></span>
         </div>
         <div v-if="detailError" class="request-error" role="alert">{{ detailError }}</div>
         <dl class="detail-grid">
@@ -692,20 +841,70 @@ onUnmounted(() => {
           </template>
           <dt>采集环境</dt><dd>{{ environmentName(detail.environment) }}</dd>
           <template v-if="detail.dns_candidates?.length">
-            <dt>DNS 候选域名</dt><dd>{{ detail.dns_candidates.join('、') }}（同主机、PID 和答案 IP，连接前 5 分钟{{ detail.dns_candidates.length > 1 ? '，存在多个候选' : '' }}）</dd>
+            <dt>DNS 候选域名</dt><dd>
+              {{ detail.dns_candidates.join('、') }}（同主机、PID 和答案 IP，连接前 5 分钟{{ detail.dns_candidates.length > 1 ? '，存在多个候选' : '' }}）
+              <details v-if="detail.dns_matches?.length" class="dns-references">
+                <summary>查看关联的 DNS 记录</summary>
+                <div v-for="match in detail.dns_matches" :key="match.event_id">
+                  {{ match.name }} · <time :datetime="match.ts_utc">{{ localParts(match.ts_utc).join(' ') }}</time>
+                  <div class="mono cell-secondary">{{ match.event_id }}</div>
+                </div>
+              </details>
+            </dd>
           </template>
-          <dt>上报批次</dt><dd class="mono">{{ detail.batch?.batch_id ?? '历史未知' }}</dd>
+          <dt>首次上报批次</dt><dd class="mono">{{ detail.batch?.batch_id ?? '历史未知' }}</dd>
+          <template v-if="detail.assessment_batch_id && detail.assessment_batch_id !== detail.batch?.batch_id">
+            <dt>触发判定批次</dt><dd class="mono">{{ detail.assessment_batch_id }}</dd>
+          </template>
           <template v-if="detail.batch">
             <dt>上报版本</dt><dd>{{ detail.batch.agent_ver }} / Schema {{ detail.batch.schema_ver }}</dd>
             <dt>入库接收时间</dt><dd><time :datetime="detail.batch.received_at">{{ localParts(detail.batch.received_at).join(' ') }}</time></dd>
           </template>
         </dl>
-        <section v-if="detail.capture_mode !== 'full'" class="detail-section">
+        <section v-if="detail.status !== 'observed'" class="detail-section">
           <div class="detail-section-head"><h3>规则判定</h3><span>{{ detail.rule_version }}</span></div>
+          <div v-if="detail.policy_match" class="observation-explainer">
+            <strong>{{ policyLabels[detail.policy_match.kind] }} · {{ detail.policy_match.id }}</strong>
+            <p>规则原分 {{ detail.policy_match.score_before_policy }}，最终 {{ detail.score }} 分</p>
+            <p>{{ detail.policy_match.reason }}</p>
+          </div>
           <ul v-if="detail.hits.length" class="rule-list">
             <li v-for="hit in detail.hits" :key="hit.id"><code>{{ hit.id }}</code><span>{{ hit.name }}<small v-if="hit.reason"> · {{ hit.reason }}</small></span><strong>+{{ hit.score }}</strong></li>
           </ul>
           <p v-else class="muted">无命中规则</p>
+          <a v-if="fullView" class="el-button is-link el-button--primary" :href="riskEventLink(detail)">在连接事件中查看</a>
+        </section>
+        <section v-else class="detail-section">
+          <div class="detail-section-head"><h3>为什么没有进入连接事件？</h3></div>
+          <p class="observation-explainer">{{ assessmentExclusions[detail.assessment_exclusion]?.[1] || '这条记录目前只保存了观测信息。完成规则判定后，可用相同事件 ID 在「连接事件」中查询。' }}</p>
+        </section>
+        <section v-if="detail.source === 'live' && detail.status !== 'observed'" class="detail-section">
+          <div class="detail-section-head"><h3>人工研判</h3>
+            <el-button v-if="!reviewEditor" type="primary" link :disabled="detailBusy || reviewBusy" @click="openReview">
+              {{ detail.review ? '更新研判' : '记录研判' }}
+            </el-button>
+          </div>
+          <dl v-if="detail.review && !reviewEditor" class="detail-grid">
+            <dt>结论</dt><dd>{{ reviewLabels[detail.review.verdict] }}</dd>
+            <dt>依据</dt><dd>{{ detail.review.note }}</dd>
+            <dt>记录时间</dt><dd>{{ localParts(detail.review.reviewed_at).join(' ') }}</dd>
+          </dl>
+          <p v-else-if="!reviewEditor" class="muted">确认有风险的现场记录可进入风险样本库。</p>
+          <form v-else class="review-form" @submit.prevent="saveEventReview">
+            <label>研判结论
+              <el-select v-model="reviewVerdict" aria-label="研判结论" placeholder="选择结论">
+                <el-option v-for="(label, value) in reviewLabels" :key="value" :label="label" :value="value" />
+              </el-select>
+            </label>
+            <label>研判依据
+              <el-input v-model="reviewNote" type="textarea" :rows="3" maxlength="600" aria-label="研判依据"
+                placeholder="填写能复核的事实，例如来源核查或证据记录" />
+            </label>
+            <div class="artifact-actions">
+              <el-button native-type="submit" type="primary" :disabled="!reviewVerdict || !reviewNote.trim()" :loading="reviewBusy">保存研判</el-button>
+              <el-button :disabled="reviewBusy" @click="reviewEditor = false">取消</el-button>
+            </div>
+          </form>
         </section>
         <section class="detail-section">
           <div class="detail-section-head"><h3>事件证据</h3></div>
@@ -747,7 +946,12 @@ onUnmounted(() => {
             <el-option v-for="item in environments" :key="item.value" :label="item.label" :value="item.value" />
           </el-select>
         </label>
-        <p>{{ exportMode === 'report' ? '按 UTC 季度导出固定目标事件的统计摘要、事件明细和口径附录（XLSX）。' : '起止日期均包含。按日期、环境、来源和风险等级统计唯一事件数。' }}</p>
+        <label>采集模式
+          <el-select v-model="exportCaptureMode" :empty-values="[null, undefined]" aria-label="导出采集模式">
+            <el-option v-for="item in captureModes" :key="item.value" :label="item.label" :value="item.value" />
+          </el-select>
+        </label>
+        <p>{{ exportMode === 'report' ? '按 UTC 季度汇总已判定连接，附待研判和预警明细（XLSX）。' : '起止日期均包含。按日期、环境、来源和风险等级统计已判定连接数。' }}</p>
         <div class="report-actions">
           <el-button @click="exportOpen = false">取消</el-button>
           <el-button native-type="submit" type="primary" :icon="Download" :loading="exportBusy">生成并下载</el-button>
@@ -766,6 +970,7 @@ onUnmounted(() => {
           <dt>导出时间 UTC</dt><dd>{{ audit.exported_at }}</dd>
           <dt>范围 UTC</dt><dd>{{ audit.selection.from_utc }} 至 {{ audit.selection.to_utc }}（终点不含）</dd>
           <dt>来源与环境</dt><dd>{{ sourceName(audit.selection.source) }} · {{ environmentName(audit.selection.environment) }}</dd>
+          <dt>采集模式</dt><dd>{{ captureModeName(audit.product_version === 1 ? 'targeted' : (audit.selection.capture_mode ?? '')) }}</dd>
           <dt>事件数</dt><dd>{{ audit.event_count }}</dd>
           <dt>SHA-256</dt><dd class="mono">{{ audit.sha256 }}</dd>
           <template v-if="audit.reproduced_from">

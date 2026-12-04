@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/csv"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -67,7 +69,8 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 	check(t, err)
 	oldEvidence, err := makeEvidence(Record{Event: legacy, Decision: legacyDecision})
 	check(t, err)
-	_, err = store.saveArtifact(ctx, oldEvidence)
+	_, err = pool.Exec(ctx, `INSERT INTO artifacts (id, kind, event_id, filename, sha256, content) VALUES ($1,$2,$3,$4,$5,$6)`,
+		oldEvidence.ID, oldEvidence.Kind, oldEvidence.EventID, oldEvidence.Filename, oldEvidence.SHA256, oldEvidence.Content)
 	check(t, err)
 
 	check(t, store.migrate(ctx))
@@ -86,7 +89,9 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		payload, err := json.Marshal(body)
 		check(t, err)
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(method, path, bytes.NewReader(payload)))
+		req := httptest.NewRequest(method, path, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(response, req)
 		if response.Code != status {
 			t.Fatalf("%s %s status %d, want %d: %s", method, path, response.Code, status, response.Body)
 		}
@@ -160,7 +165,7 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 	manifest := readResponse[ExportRun](t, request(http.MethodGet, "/v1/exports/"+report.ID, nil, http.StatusOK))
 	if !reflect.DeepEqual(manifest, report) || manifest.Operator != "demo-integrator" ||
 		manifest.OperatorSource != "gateway_os_account" || manifest.ExportedAt.IsZero() ||
-		!reflect.DeepEqual(manifest.Fields, reportFields) || len(manifest.Policies) != 1 ||
+		!reflect.DeepEqual(manifest.Fields, reportFieldsFor(exportVersion)) || len(manifest.Policies) != 1 ||
 		manifest.Policies[0] != (RulePolicy{rules.Version, Thresholds{40, 70}}) {
 		t.Fatalf("incomplete export metadata: %+v", manifest)
 	}
@@ -202,7 +207,7 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		event := full.Events[index]
 		view := readResponse[Record](t, request(http.MethodGet, "/v1/events/"+event.ID, nil, http.StatusOK))
 		if view.CaptureMode != captureFull || view.PeerScope != scope || view.Direction != "unknown" ||
-			view.Status != statusObserved || view.RuleVersion != "" || len(view.Hits) != 0 || view.Process != nil ||
+			view.Status != statusObserved || view.AssessmentExclusion != "missing_connect" || view.RuleVersion != "" || len(view.Hits) != 0 || view.Process != nil ||
 			view.SourceScope != event.SourceScope || view.DestinationScope != event.DestinationScope {
 			t.Fatalf("incorrect full TCP observation: %+v", view)
 		}
@@ -245,6 +250,27 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 	reproducedCSV := redo(product)
 	if !bytes.Equal(download(reproducedCSV.DownloadURL, reproducedCSV.SHA256), csvData) {
 		t.Fatal("reproduced CSV changed")
+	}
+	legacyRecords, err := listRecords(ctx, pool, Filter{From: &report.Selection.From, To: &report.Selection.To,
+		Source: sourceReplay, Environment: environmentDemo}, 0, nil, nil)
+	check(t, err)
+	legacyRecords = slices.DeleteFunc(legacyRecords, func(r Record) bool { return r.ID == late.ID })
+	legacyReport, err := makeReport(report.Selection, report.Policies, legacyRecords, 1)
+	check(t, err)
+	_, err = store.saveArtifact(ctx, legacyReport)
+	check(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO export_runs
+		(export_id, product_code, product_version, exported_at, operator_name, operator_source, selection, fields, rule_policies, event_count)
+		SELECT $1, product_code, 1, exported_at, operator_name, operator_source, selection, $2, rule_policies, event_count
+		FROM export_runs WHERE export_id=$3`, legacyReport.ID, reportFields, report.ID)
+	check(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO export_members (export_id,event_id,decision)
+		SELECT $1,event_id,decision FROM export_members WHERE export_id=$2`, legacyReport.ID, report.ID)
+	check(t, err)
+	v1 := redo(ExportRun{ID: legacyReport.ID})
+	if v1.Version != 1 || !reflect.DeepEqual(v1.Fields, reportFields) ||
+		!reflect.DeepEqual(workbookRows(t, download(v1.DownloadURL, v1.SHA256)), workbookRows(t, legacyReport.Content)) {
+		t.Fatal("v1 report could not be reproduced in its original format")
 	}
 
 	targeted := full.Events[3]
@@ -335,7 +361,7 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		tooEarly := opened.Add(-time.Second)
 		send(TCPObservation{Closed: &tooEarly}, 409)
 		got := readResponse[Record](t, request("GET", "/v1/events/"+e.ID, nil, 200))
-		if got.Direction != "inbound" || !got.TCP.Snapshot || !got.TCP.Closed.Equal(closed) || !got.TCP.Opened.Equal(opened) {
+		if got.Direction != "inbound" || got.AssessmentExclusion != "inbound" || !got.TCP.Snapshot || !got.TCP.Closed.Equal(closed) || !got.TCP.Opened.Equal(opened) {
 			t.Fatalf("lost lifecycle: %+v", got)
 		}
 		request("POST", "/v1/events", Batch{ulid.Make().String(), 1, "legacy", []Event{e}}, 400)
@@ -399,6 +425,30 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		}
 		request("GET", query+"asset&asset_category=invalid", nil, 400)
 		request("GET", query+"dns&pid=-1", nil, 400)
+		request("GET", query+"asset&group=failed", nil, 400)
+		missingIP, failed := dns, dns
+		missingIP.ID, failed.ID = id(), id()
+		missingIP.DNS = &DNSResult{Name: "no-ip.example.test", Type: 5, Answers: []string{}}
+		failed.DNS = &DNSResult{Name: "missing.example.test", Type: 1, Status: 9003}
+		loopback, specific := udp, udp
+		loopback.ID, specific.ID = id(), id()
+		loopback.UDP = &UDPEndpoint{IP: "127.0.0.8", Port: 5353}
+		specific.UDP = &UDPEndpoint{IP: "192.168.5.4", Port: 5353}
+		request("POST", path, ContextBatch{id(), 3, "test-context", []ContextFact{missingIP, failed, loopback, specific}}, 200)
+		for _, tc := range []struct{ kind, group, id string }{
+			{"dns", "answered", dns.ID}, {"dns", "no_ip", missingIP.ID}, {"dns", "failed", failed.ID},
+			{"udp_endpoint", "any_address", udp.ID}, {"udp_endpoint", "loopback", loopback.ID}, {"udp_endpoint", "specific", specific.ID},
+		} {
+			result := readResponse[struct {
+				Events []struct {
+					ContextFact
+					Group string
+				}
+			}](t, request("GET", query+tc.kind+"&group="+tc.group, nil, 200))
+			if len(result.Events) != 1 || result.Events[0].ID != tc.id || result.Events[0].Group != tc.group {
+				t.Fatalf("incorrect observation group %s: %+v", tc.group, result.Events)
+			}
+		}
 
 		many := ContextBatch{id(), 3, "test-context", nil}
 		for i := 0; i < 101; i++ {
@@ -418,6 +468,7 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 			t.Fatal("context cursor missing after a full page")
 		}
 		request("GET", cursors+"&q=another&cursor="+first.Next, nil, 400)
+		request("GET", cursors+"&q=drive&group=answered&cursor="+first.Next, nil, 400)
 		last := readResponse[contextPage](t, request("GET", cursors+"&q=drive&cursor="+first.Next, nil, 200))
 		if len(last.Events) != 1 || last.Events[0].ID != many.Events[0].ID || last.Next != "" {
 			t.Fatal("filtered cursor did not reach the remaining record")
@@ -465,6 +516,186 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 			t.Fatal("a later empty hour did not break the streak")
 		}
 	})
+	t.Run("full outbound assessment and exports", func(t *testing.T) {
+		e := batch.Events[0]
+		e.ID, e.Host, e.Source, e.CaptureMode = ulid.Make().String(), "full-risk-test", sourceLive, captureFull
+		e.SourceIP, e.DestinationIP, e.DestinationPort = "192.168.5.2", "192.168.5.3", 18081
+		e.TCP = &TCPObservation{Snapshot: true}
+		e.Time = start.Add(3 * time.Hour)
+		opened := e.Time.Add(-time.Second)
+		path := "/v1/events/" + e.ID
+		send := func(event Event) string {
+			t.Helper()
+			b := Batch{ulid.Make().String(), 2, "full-risk-test", []Event{event}}
+			request("POST", "/v1/events", b, 200)
+			if retry := readResponse[BatchResult](t, request("POST", "/v1/events", b, 200)); retry.Duplicates != 1 {
+				t.Fatalf("full batch retry: %+v", retry)
+			}
+			return b.ID
+		}
+		firstBatch := send(e)
+		before := readResponse[Artifact](t, request("POST", path+"/evidence", nil, 200))
+		reportBody := map[string]string{"quarter": "2026-Q4", "capture_mode": "full", "source": "live", "environment": "demo"}
+		csvBody := map[string]string{"from_date": "2026-10-01", "to_date": "2026-12-31", "capture_mode": "full", "source": "live", "environment": "demo"}
+		prior := readResponse[ExportRun](t, request("POST", "/v1/reports", reportBody, 201))
+		if prior.EventCount != 0 {
+			t.Fatal("snapshot-only full record appeared in a risk export")
+		}
+		dns := ContextFact{ID: ulid.Make().String(), Host: e.Host, Time: opened.Add(-time.Second), Kind: "dns", PID: e.PID,
+			DNS: &DNSResult{Name: "target.example.test", Type: 1, Answers: []string{e.DestinationIP}}}
+		request("POST", "/v1/events", ContextBatch{ulid.Make().String(), 3, "test-context", []ContextFact{dns}}, 200)
+		e.TCP = &TCPObservation{OpenKind: "connect", Opened: &opened}
+		assessmentBatch := send(e)
+		got := readResponse[Record](t, request("GET", path, nil, 200))
+		if got.ID != e.ID || got.Status != "alert" || got.AssessmentExclusion != "" || got.Score != 100 || !got.TCP.Snapshot || got.Direction != "outbound" ||
+			got.Batch.ID != firstBatch || got.AssessmentBatch != assessmentBatch || len(got.Hits) != 2 ||
+			len(got.DNSMatches) != 1 || got.DNSMatches[0].ID != dns.ID {
+			t.Fatalf("full assessment differs from expected rule evidence: %+v", got)
+		}
+		finished := e.Time.Add(time.Second)
+		e.TCP = &TCPObservation{Closed: &finished}
+		send(e)
+		dns.ID = ulid.Make().String()
+		dns.DNS.Name = "late.example.test"
+		request("POST", "/v1/events", ContextBatch{ulid.Make().String(), 3, "test-context", []ContextFact{dns}}, 200)
+		if later := readResponse[Record](t, request("GET", path, nil, 200)); !reflect.DeepEqual(got.Decision, later.Decision) || !later.TCP.Closed.Equal(finished) {
+			t.Fatalf("later lifecycle or DNS changed the assessment: %+v", later)
+		}
+		for _, tc := range []struct{ peer, reason string }{
+			{"127.0.0.1", "loopback"}, {e.SourceIP, "same_address"}, {"224.0.0.1", "address_scope"}, {"0.0.0.0", "address_scope"},
+		} {
+			other := e
+			other.ID, other.DestinationIP = ulid.Make().String(), tc.peer
+			other.TCP = &TCPObservation{OpenKind: "connect", Opened: &opened}
+			send(other)
+			observed := readResponse[Record](t, request("GET", "/v1/events/"+other.ID, nil, 200))
+			if observed.Status != statusObserved || observed.AssessmentExclusion != tc.reason {
+				t.Fatalf("TCP exclusion reason for %s: %+v", tc.peer, observed)
+			}
+		}
+		inbound := e
+		inbound.ID = ulid.Make().String()
+		inbound.TCP = &TCPObservation{OpenKind: "accept", Opened: &opened}
+		send(inbound)
+		riskQuery := "/v1/events?view=risk&capture_mode=full&event_id=" + e.ID
+		listed := readResponse[struct{ Events []Record }](t, request("GET", riskQuery, nil, 200))
+		summary := readResponse[map[string]int](t, request("GET", "/v1/events/summary?view=risk&capture_mode=full", nil, 200))
+		if len(listed.Events) != 1 || listed.Events[0].ID != e.ID || summary["alert"] != 1 || summary["review"] != 0 || summary["normal"] != 0 {
+			t.Fatalf("incorrect full risk list or summary: %+v / %v", listed, summary)
+		}
+		evidence := readResponse[Artifact](t, request("POST", path+"/evidence", nil, 200))
+		if evidence.ID == before.ID || evidence.EventID == nil || *evidence.EventID != e.ID {
+			t.Fatal("assessed event returned observation-only evidence")
+		}
+		content := download("/v1/evidence/"+evidence.ID+"/download", evidence.SHA256)
+		archive, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
+		check(t, err)
+		decisionReader, err := archive.Open("decision.json")
+		check(t, err)
+		var archived Decision
+		check(t, json.NewDecoder(decisionReader).Decode(&archived))
+		check(t, decisionReader.Close())
+		if !reflect.DeepEqual(got.Decision, archived) {
+			t.Fatalf("evidence decision differs from API: %+v", archived)
+		}
+		download("/v1/evidence/"+before.ID+"/download", before.SHA256)
+		newRun := readResponse[ExportRun](t, request("POST", "/v1/reports", reportBody, 201))
+		newCSV := readResponse[ExportRun](t, request("POST", csvEndpoint, csvBody, 201))
+		xlsx := workbookRows(t, download(newRun.DownloadURL, newRun.SHA256))
+		csvData := download(newCSV.DownloadURL, newCSV.SHA256)
+		if newRun.EventCount != 1 || newCSV.EventCount != 1 || len(xlsx[detailSheet]) != 2 ||
+			xlsx[detailSheet][1][0] != e.ID || xlsx[detailSheet][1][13] != "全机出站" ||
+			!bytes.Contains(csvData, []byte("2026-10-01,demo,live,alert,1")) {
+			t.Fatalf("full event omitted or duplicated in exports: %v / %s", xlsx, csvData)
+		}
+		combined := readResponse[ExportRun](t, request("POST", "/v1/reports", map[string]string{"quarter": "2026-Q4", "source": "live"}, 201))
+		fixed := readResponse[ExportRun](t, request("POST", "/v1/reports",
+			map[string]string{"quarter": "2026-Q4", "source": "live", "capture_mode": "targeted"}, 201))
+		if combined.EventCount != fixed.EventCount+newRun.EventCount {
+			t.Fatal("all-modes export did not combine the targeted and full assessments")
+		}
+		priorRedo := readResponse[ExportRun](t, request("POST", "/v1/exports/"+prior.ID+"/reproduce", nil, 201))
+		if priorRedo.EventCount != 0 {
+			t.Fatal("older report gained the late assessment during reproduction")
+		}
+		e.ID = ulid.Make().String()
+		e.TCP = &TCPObservation{OpenKind: "connect", Opened: &opened}
+		send(e)
+		repeat := readResponse[Record](t, request("GET", "/v1/events/"+e.ID, nil, 200))
+		if repeat.Status != "review" || repeat.Score != 60 || len(repeat.Hits) != 1 || repeat.Hits[0].ID != "R-01" {
+			t.Fatalf("second connection did not use the full destination baseline: %+v", repeat)
+		}
+		_, err = pool.Exec(ctx, `UPDATE events SET status='observed', decision=$2 WHERE event_id=$1`, e.ID,
+			Decision{Status: statusObserved, Hits: []RuleHit{}})
+		check(t, err)
+		old := readResponse[Record](t, request("GET", "/v1/events/"+e.ID, nil, 200))
+		if old.Direction != "outbound" || old.AssessmentExclusion != "historical" {
+			t.Fatalf("pre-upgrade outbound observation was not explained: %+v", old)
+		}
+	})
+
+	t.Run("reviewed risk export and library reuse", func(t *testing.T) {
+		const exports = "/v1/risk-library/exports"
+		request("POST", exports, map[string]any{}, 409)
+		e := targeted
+		e.ID, e.Host, e.DestinationIP, e.DestinationPort = ulid.Make().String(), "review-host", "192.0.2.49", 443
+		process := `C:\Tools\sample.exe`
+		e.Process = &process
+		unreviewed := e
+		unreviewed.ID, unreviewed.DestinationPort = ulid.Make().String(), 3389
+		request("POST", "/v1/events", Batch{ulid.Make().String(), 1, "test-library", []Event{e, unreviewed}}, 200)
+		reviewPath := "/v1/events/" + e.ID + "/review"
+		payload := map[string]any{"verdict": "risk", "note": "经受控用例确认非授权连接", "previous_revision": 0}
+		request("PUT", "/v1/events/"+batch.Events[0].ID+"/review", payload, 409)
+		first := readResponse[EventReview](t, request("PUT", reviewPath, payload, 200))
+		retry := readResponse[EventReview](t, request("PUT", reviewPath, payload, 200))
+		if first.Revision != retry.Revision {
+			t.Fatal("retry created another review revision")
+		}
+		asSeen := readResponse[Record](t, request("GET", "/v1/events/"+e.ID, nil, 200))
+		if asSeen.Review == nil || asSeen.Review.Revision != first.Revision || asSeen.Status != "review" {
+			t.Fatalf("manual review altered the original rule result or is missing: %+v", asSeen)
+		}
+		packageRun := readResponse[RiskLibraryExport](t, request("POST", exports, map[string]any{}, 201))
+		packageBytes := download(packageRun.DownloadURL, packageRun.SHA256)
+		var bundle RiskLibrary
+		check(t, json.Unmarshal(packageBytes, &bundle))
+		if packageRun.SampleCount != 1 || packageRun.Matchable != 1 || len(bundle.Samples) != 1 || bundle.Samples[0].EventID != e.ID ||
+			bundle.Samples[0].Review.Revision != first.Revision || bundle.Samples[0].Record.RuleVersion != asSeen.RuleVersion {
+			t.Fatalf("package includes unexpected review or lost lineage: %+v", bundle)
+		}
+		dir := t.TempDir()
+		check(t, os.WriteFile(filepath.Join(dir, "library.json"), packageBytes, 0600))
+		config := filepath.Join(dir, "rules.yaml")
+		check(t, os.WriteFile(config, []byte("version: library-test\nrisk_library_path: library.json\nrules:\n  r06: {name: 新目的地址, score: 40}\n"), 0600))
+		withLibrary, err := loadRules(config)
+		check(t, err)
+		decision := withLibrary.evaluate(e, true)
+		if decision.Status != "review" || decision.Policy == nil || decision.Policy.Kind != "risk_library" ||
+			decision.Policy.ID != e.ID || decision.Policy.LibrarySHA256 != packageRun.SHA256 {
+			t.Fatalf("reused dataset did not identify the matching connection: %+v", decision)
+		}
+		incoming := e
+		incoming.ID, incoming.SourcePort = ulid.Make().String(), e.SourcePort+1
+		_, err = store.ingest(ctx, Batch{ulid.Make().String(), 1, "reused-library", []Event{incoming}}, withLibrary)
+		check(t, err)
+		persisted := readResponse[Record](t, request("GET", "/v1/events/"+incoming.ID, nil, 200))
+		if persisted.Policy == nil || persisted.Policy.ID != e.ID || persisted.Score != 40 || persisted.Status != "review" {
+			t.Fatalf("the matching library decision was not saved on ingestion: %+v", persisted)
+		}
+		e.Host = "other-host"
+		if decision := withLibrary.evaluate(e, true); decision.Status != "normal" || decision.Policy != nil {
+			t.Fatal("library reused a sample outside its confirmed scope")
+		}
+		payload["verdict"], payload["note"] = "trusted", "复核后确认受控端点可信"
+		request("PUT", reviewPath, payload, 409)
+		payload["previous_revision"] = first.Revision
+		request("PUT", reviewPath, payload, 200)
+		request("POST", exports, map[string]any{}, 409)
+		if !bytes.Equal(packageBytes, download(packageRun.DownloadURL, packageRun.SHA256)) {
+			t.Fatal("later review rewrote an already exported package")
+		}
+	})
 }
 
 func TestRemoteProcessRule(t *testing.T) {
@@ -490,7 +721,7 @@ func TestRemoteProcessRule(t *testing.T) {
 	if !slices.Equal(d.EnabledRules, []string{"R-06"}) || d.Score != 40 {
 		t.Fatalf("rule inventory: %+v", d)
 	}
-	report, err := makeReport(ExportSelection{Quarter: "2026-Q4"}, nil, []Record{{Event: e, Decision: d}})
+	report, err := makeReport(ExportSelection{Quarter: "2026-Q4"}, nil, []Record{{Event: e, Decision: d}}, 1)
 	check(t, err)
 	rows := workbookRows(t, report.Content)[summarySheet]
 	if !reflect.DeepEqual(rows[len(rows)-1], []string{"R-06", "1"}) {

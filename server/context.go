@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -214,19 +215,47 @@ func (a API) contextList(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, "资产类别无效")
 		return
 	}
+	group := p.Get("group")
+	groups := map[string][]string{
+		"dns":          {"answered", "no_ip", "failed"},
+		"udp_endpoint": {"any_address", "loopback", "specific"},
+	}
+	if group != "" && !slices.Contains(groups[kind], group) {
+		apiError(w, 400, "观测分组无效")
+		return
+	}
 	filter := struct {
 		Filter
 		Kind, Query, Category string
-	}{f, kind, query, category}
+		Group                 string `json:",omitempty"`
+	}{f, kind, query, category, group}
 	after, err := decodeCursor(p.Get("cursor"), filter)
 	if err != nil {
 		apiError(w, 400, err.Error())
 		return
 	}
-	args := []any{kind, f.From, f.To, f.Host, f.PID, query, category}
-	sql := `SELECT payload FROM context_observations WHERE kind=$1 AND ts_utc >= $2 AND ts_utc < $3
+	args := []any{kind, f.From, f.To, f.Host, f.PID, query, category, group}
+	sql := `SELECT payload || jsonb_build_object('group', classification.name)
+		FROM context_observations CROSS JOIN LATERAL (
+			SELECT CASE kind
+				WHEN 'dns' THEN CASE
+					WHEN (payload#>>'{dns,status}') IS DISTINCT FROM '0' THEN 'failed'
+					WHEN jsonb_typeof(payload#>'{dns,answers}') = 'array' THEN
+						CASE WHEN jsonb_array_length(payload#>'{dns,answers}') > 0 THEN 'answered' ELSE 'no_ip' END
+					ELSE 'no_ip'
+				END
+				WHEN 'udp_endpoint' THEN CASE
+					WHEN (payload#>>'{udp,ip}')::inet IN ('0.0.0.0', '::', '::ffff:0.0.0.0') THEN 'any_address'
+					WHEN (payload#>>'{udp,ip}')::inet <<= '127.0.0.0/8' OR (payload#>>'{udp,ip}')::inet <<= '::ffff:127.0.0.0/104'
+						OR (payload#>>'{udp,ip}')::inet = '::1' THEN 'loopback'
+					ELSE 'specific'
+				END
+				ELSE payload#>>'{asset,category}'
+			END AS name
+		) classification WHERE kind=$1 AND ts_utc >= $2 AND ts_utc < $3
 		AND ($4='' OR host_id=$4) AND ($5::bigint=0 OR pid=$5 OR payload#>>'{asset,fields,pid}'=$5::text)
 		AND ($7='' OR payload#>>'{asset,category}'=$7)
+		AND ($8='' OR classification.name=$8)
 		AND ($6='' OR CASE kind
 			WHEN 'dns' THEN strpos(lower(payload#>>'{dns,name}'),lower($6))>0
 			WHEN 'udp_endpoint' THEN strpos(lower(payload#>>'{udp,ip}'),lower($6))>0 OR payload#>>'{udp,port}'=$6
@@ -236,7 +265,7 @@ func (a API) contextList(w http.ResponseWriter, r *http.Request) {
 			)
 		END)`
 	if after != nil {
-		sql += ` AND (ts_utc,event_id)<($8::timestamptz,$9::text)`
+		sql += ` AND (ts_utc,event_id)<($9::timestamptz,$10::text)`
 		args = append(args, after.At, after.ID)
 	}
 	rows, err := a.store.pool.Query(r.Context(), sql+` ORDER BY ts_utc DESC,event_id DESC LIMIT 101`, args...)
@@ -244,7 +273,11 @@ func (a API) contextList(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	facts, err := pgx.CollectRows(rows, pgx.RowTo[ContextFact])
+	type contextRow struct {
+		ContextFact
+		Group string `json:"group"`
+	}
+	facts, err := pgx.CollectRows(rows, pgx.RowTo[contextRow])
 	if err != nil {
 		serverError(w, err)
 		return

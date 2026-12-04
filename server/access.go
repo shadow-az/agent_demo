@@ -53,6 +53,8 @@ func logAccess(ctx context.Context, db queries, artifact Artifact, action, opera
 	var err error
 	if artifact.Kind == "evidence" {
 		fields, err = evidenceFields(artifact.Content)
+	} else if artifact.Kind == riskLibraryKind {
+		fields = map[string][]string{"json": {"schema_ver", "library_id", "generated_at", "samples", "samples.match", "samples.review", "samples.record"}}
 	} else {
 		err = db.QueryRow(ctx, `SELECT COALESCE((SELECT fields FROM export_runs WHERE export_id=$1), '{}'::jsonb)`, artifact.ID).Scan(&fields)
 	}

@@ -53,11 +53,43 @@
 
 双击启动后，确认 Windows UAC 即可启用 ETW，捕捉短连接并查看建立方向和断开时间。ETW Connect 表示出站，Accept 表示入站。仅有快照或断开依据的现存套接字显示方向未知。取消 UAC 后，启动器会继续运行普通权限下可用的采集通道。
 
-全机观测只标记「已观测」。风险 CSV、季度 XLSX 和 R-06 首次目的地址判定使用固定目标事件。两种启动模式共用启动锁。结束当前窗口后再切换，已有数据保存在库里。全机待发批次保存到 `.demo/agent-queue-full`，容量为 200 MiB。达到容量时，`.demo/launcher-agent.log` 的 `queue_full` 记录该轮未能写入的观测数，已落盘批次等待补报。采样日志还记录两个地址族的读取状态及每轮耗时。
+全机模式下，ETW 确认的出站 TCP 会进入规则判定，前提是本端和对端为不同的单播地址，且排除回环和链路本地地址。局域网私有地址也在判定范围内。全机与固定目标模式分别记录 R-06 的首次目的地址和端口。判定完成后，在「连接事件」选择「全机出站」，可用原事件 ID 查询规则、生成证据包。导出时选「全机出站」可单独汇总这部分记录。仅有入站、回环或方向未知依据的记录显示「已观测」。
+
+#### 验证一条全机现场预警
+
+1. 更新构建产物后停止原启动窗口，再双击 `Start-Full-TCP.cmd` 并确认 UAC。等网关和 Agent 启动后再建立连接。
+2. 在这台电脑上连接一台你有权限访问、已启用远程桌面的局域网电脑。也可运行 `Test-NetConnection -ComputerName <对端IP> -Port 3389`，确认 `TcpTestSucceeded` 为 `True`。在默认规则下，非运维主机连接 3389 会命中 R-04（75 分），达到 70 分的预警门槛。
+3. 在「连接事件」选择「现场 TCP」「全机出站」「预警」，按目的 IP、端口和时间打开详情。生成证据包后可下载 ZIP。导出风险 CSV 或季度 XLSX 时选择「全机出站」，确保 UTC 日期覆盖这次连接。
+
+也可连接自己管理的其他机器上已监听的 `18081`，例如运行 `Run-Live.cmd -TargetIP <对端IP> -TargetPort 18081 -ExternalListener`。在默认规则下，全机模式首次成功连接该未登记端点命中 R-01（60 分）和 R-06（40 分）。再次连接同一端点时，只有 R-01 则为待研判。双击 `Run-Live.cmd` 使用的是本机回环地址，可在全机「终端观测」中查到。
+
+两种启动模式共用启动锁。结束当前窗口后再切换，已有数据保存在库里。全机待发批次保存到 `.demo/agent-queue-full`，容量为 200 MiB。达到容量时，`.demo/launcher-agent.log` 的 `queue_full` 记录该轮未能写入的观测数，已落盘批次等待补报。采样日志还记录两个地址族的读取状态及每轮耗时。
+
+### 黑白名单与风险样本库
+
+规则分值与名单在 `rules/demo.yaml`。保存后重启网关，新判定会保存规则版本、配置摘要、原规则分、名单命中依据与最终分。两个名单均从空配置开始，用已核对的业务信息填充。下面的地址和主机是示例。
+
+```yaml
+allowlist:
+  - id: approved-maintenance
+    reason: 已核对的维护连接
+    host_id: office-win-01
+    process_path: 'C:\Windows\System32\mstsc.exe'
+    destination: '192.0.2.20:3389'
+denylist:
+  - id: confirmed-endpoint
+    reason: 已核对的风险对端
+    destination: '192.0.2.90:4444'
+risk_library_path: ''
+```
+
+黑名单命中后为 100 分，优先于白名单。白名单须同时匹配主机、完整进程路径及目的 IP 和端口，命中后为普通且保留原规则命中。两个名单均可增加 `domain`，要求已有唯一、精确匹配的 DNS 候选。黑名单可增加 `host_id` 和 `process_path` 限定范围。同一名单内多条符合时使用配置顺序第一条。IPv6 目的地址使用 `[IPv6]:端口` 格式。已有 `business_groups` 仍按 R-01 减 20 分。
+
+在「连接事件」的现场 TCP 详情中点「记录研判」，填写结论和依据。页面的「导出风险样本库」打包所有最新结论为「确认有风险」的现场记录，记录原事件、规则判定、研判依据和匹配范围。将下载的 JSON 路径写入 `risk_library_path` 后重启网关。相对路径以规则文件所在目录为准。同主机、进程、目的端点及可用的唯一域名匹配时，参考命中把分数至少提高到 40 分，原有规则仍可升为预警。进程路径缺失的确认样本可留作证据。已导出的样本包保留生成时的结论，改判后可重新导出。
 
 ### DNS、UDP 与资产观测
 
-双击 `Start-Full-TCP.cmd` 会自动开启上下文采集。在「终端观测」切换 **TCP 连接、DNS 查询、UDP 本地端点或资产快照**。四个页签共用主机和日期筛选。DNS 可按域名和 PID 查找，UDP 可按本地 IP、端口和 PID 查找，资产可按类别和关键词查找。表格上方的「字段说明」解释各类观测的含义。
+双击 `Start-Full-TCP.cmd` 会自动开启上下文采集。在「终端观测」切换 **TCP 连接、DNS 查询、UDP 本地端点或资产快照**。每个页签的「字段说明」解释常用字段，单条「详情」显示该记录的字段和值。DNS 可以按查询结果筛选，UDP 可以按绑定范围筛选，资产可以按类别筛选。展开「更多筛选」可按主机或 PID 查找。TCP 详情会显示规则判定，或说明这条「已观测」记录为什么没有进入「连接事件」。
 
 DNS 使用 Windows DNS Client ETW 完成事件。UDP 每 15 秒读取本地绑定 IP、端口、PID 和可用的 IPv6 范围 ID。安装或解压 osquery 5.24.x 后，将 `DEMO_OSQUERY_PATH` 指向 `osqueryi.exe`。启动器每 15 分钟采集进程、当前登录、USB 驱动关联设备和已安装软件。需要跳过 UAC 时，可从 PowerShell 运行 `./Start-Full-TCP.cmd -NoEtw`。
 
@@ -72,7 +104,7 @@ DNS 使用 Windows DNS Client ETW 完成事件。UDP 每 15 秒读取本地绑�
 
 首次返回 `{"inserted":4,"duplicates":0}`，再次返回 `{"inserted":0,"duplicates":4}`。本次回放的 4 条样例包含 1 条普通、1 条待研判和 2 条预警。回放默认使用当前 UTC 季度，可用 `-Quarter YYYY-Qn` 指定。控制台以浏览器本地时区显示事件时间及筛选日期，报表季度按 UTC 计算。场景由固定数据生成，执行回放时只向本机网关上报记录。
 
-规则包 `demo-4` 从 `rules/demo.yaml` 加载，新判定保存启用的规则编号和原因，历史判定继续用于报告重算。
+规则包从 `rules/demo.yaml` 加载，新判定保存启用的规则编号、原因和规则配置摘要，历史判定继续用于报告重算。
 
 | 规则 | Demo 判定依据 |
 | --- | --- |
@@ -117,6 +149,7 @@ DNS 使用 Windows DNS Client ETW 完成事件。UDP 每 15 秒读取本地绑�
 | `src_scope_id`、`dst_scope_id` | 全机 IPv6 记录可带的本端及对端接口范围 ID |
 | `environment` | 网关写入 `demo` 表示演示环境，旧记录为 `unknown` |
 | `batch` | 首次入库的批次 ID、`schema_ver`、`agent_ver` 和 UTC 接收时间。旧记录缺失时为 `null` |
+| `assessment_batch_id` | 全机连接触发判定的批次 ID，可能来自 ETW 补传 |
 | `rule_version`、`thresholds`、`status` | 判定时的规则版本、待研判与预警分值下限、最终事件状态 |
 
 ## 接口
@@ -125,13 +158,13 @@ DNS 使用 Windows DNS Client ETW 完成事件。UDP 每 15 秒读取本地绑�
 | --- | --- | --- |
 | GET | `/healthz` | 检查网关和数据库 |
 | POST | `/v1/events` | 接收 Schema 1、2、3 的批次，最多 200 条且解压后最多 1 MiB，支持 JSON 和 gzip |
-| GET | `/v1/events` | 按 `from`、`to`、`host_id`、`source`、`environment`、`status`、`pid` 筛选，每页 50 条。全机视图传 `capture_mode=full`，可加 `peer_scope` |
-| GET | `/v1/events/summary` | 汇总同一查询范围的状态计数。全机视图返回 `observed` |
-| GET | `/v1/events/{id}` | 读取连接快照和入库时的规则判定 |
+| GET | `/v1/events` | 按 `from`、`to`、`host_id`、`source`、`environment`、`status`、`pid` 和 `event_id` 筛选，每页 50 条。全机观测传 `capture_mode=full`，可加 `peer_scope`。已判定的连接用 `view=risk` 查询，可再按 `capture_mode` 筛选 |
+| GET | `/v1/events/summary` | 汇总同一查询范围的状态计数。全机观测包含 `observed` 以及存在的其他状态 |
+| GET | `/v1/events/{id}` | 读取连接观测和已保存的规则判定 |
 | GET | `/v1/context` | 按 `kind`、RFC3339 的 `from`、`to` 及可选的 `host_id`、`pid`、`q`、`asset_category` 查询观测记录，以游标翻页 |
 | POST | `/v1/events/{id}/evidence` | 生成或返回已有的证据包，响应含摘要和下载地址 |
-| POST | `/v1/reports` | 接收 `quarter` 及可选的 `source`、`environment`，返回就绪的 XLSX 和交付记录 ID |
-| POST | `/v1/products/outbound-risk-daily/exports` | 接收 `from_date`、`to_date`（`YYYY-MM-DD`）及可选的 `source`、`environment`，返回就绪的 CSV 和交付记录 ID |
+| POST | `/v1/reports` | 接收 `quarter` 及可选的 `source`、`environment`、`capture_mode`，返回就绪的 XLSX 和交付记录 ID |
+| POST | `/v1/products/outbound-risk-daily/exports` | 接收 `from_date`、`to_date`（`YYYY-MM-DD`）及可选的 `source`、`environment`、`capture_mode`，返回就绪的 CSV 和交付记录 ID |
 | GET | `/v1/exports/{id}` | 查看交付记录和下载地址 |
 | GET | `/v1/artifacts/{id}/access` | 查看证据包、XLSX 或 CSV 最近 50 次访问 |
 | POST | `/v1/exports/{id}/reproduce` | 按原导出的事件集合与判定生成新的交付记录 |

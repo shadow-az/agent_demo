@@ -102,14 +102,39 @@ type RuleHit struct {
 }
 
 type Decision struct {
-	Domains      []string         `json:"dns_candidates,omitempty"`
-	DNSMatches   []DNSAssociation `json:"dns_matches,omitempty"`
-	RuleVersion  string           `json:"rule_version"`
-	EnabledRules []string         `json:"enabled_rules,omitempty"`
-	Hits         []RuleHit        `json:"hits"`
-	Score        int              `json:"score"`
-	Status       string           `json:"status"`
-	Thresholds   Thresholds       `json:"thresholds"`
+	AssessmentBatch string           `json:"assessment_batch_id,omitempty"`
+	Domains         []string         `json:"dns_candidates,omitempty"`
+	DNSMatches      []DNSAssociation `json:"dns_matches,omitempty"`
+	RuleVersion     string           `json:"rule_version"`
+	RuleSHA256      string           `json:"rule_sha256,omitempty"`
+	Policy          *PolicyMatch     `json:"policy_match,omitempty"`
+	EnabledRules    []string         `json:"enabled_rules,omitempty"`
+	Hits            []RuleHit        `json:"hits"`
+	Score           int              `json:"score"`
+	Status          string           `json:"status"`
+	Thresholds      Thresholds       `json:"thresholds"`
+}
+
+func (e Event) fullAssessmentExclusion() string {
+	switch {
+	case e.TCP == nil || e.TCP.Opened == nil:
+		return "missing_connect"
+	case e.TCP.OpenKind == "accept":
+		return "inbound"
+	case e.TCP.OpenKind != "connect":
+		return "missing_connect"
+	}
+	local, peer := netip.MustParseAddr(e.SourceIP), netip.MustParseAddr(e.DestinationIP)
+	switch {
+	case local.IsLoopback() || peer.IsLoopback():
+		return "loopback"
+	case local == peer:
+		return "same_address"
+	case !local.IsGlobalUnicast() || !peer.IsGlobalUnicast():
+		return "address_scope"
+	default:
+		return ""
+	}
 }
 
 type Thresholds struct {
@@ -127,10 +152,12 @@ type BatchLineage struct {
 type Record struct {
 	Event
 	Decision
-	Environment string        `json:"environment"`
-	Batch       *BatchLineage `json:"batch"`
-	PeerScope   string        `json:"peer_scope,omitempty"`
-	Direction   string        `json:"direction,omitempty"`
+	Environment         string        `json:"environment"`
+	Batch               *BatchLineage `json:"batch"`
+	PeerScope           string        `json:"peer_scope,omitempty"`
+	Direction           string        `json:"direction,omitempty"`
+	AssessmentExclusion string        `json:"assessment_exclusion,omitempty"`
+	Review              *EventReview  `json:"review,omitempty"`
 }
 
 type ruleDefinition struct {
@@ -152,10 +179,15 @@ type RuleSet struct {
 	DOHEndpoints      []string                  `yaml:"doh_endpoints"`
 	AuthorizedProxies []AuthorizedProxy         `yaml:"authorized_proxies"`
 	KnownDestinations []string                  `yaml:"known_destinations"`
+	Allowlist         []ConnectionPolicy        `yaml:"allowlist"`
+	Denylist          []ConnectionPolicy        `yaml:"denylist"`
+	RiskLibraryPath   string                    `yaml:"risk_library_path"`
 	Rules             map[string]ruleDefinition `yaml:"rules"`
 	known             map[netip.AddrPort]bool
 	discount          map[string]map[netip.AddrPort]string
 	doh               map[netip.AddrPort]bool
+	ruleSHA256        string
+	loadedLibrary     *LoadedRiskLibrary
 }
 
 type BusinessGroup struct {
@@ -353,6 +385,10 @@ func loadRules(path string) (*RuleSet, error) {
 	if err := rules.indexGroups(); err != nil {
 		return nil, err
 	}
+	if err := rules.loadConnectionPolicies(path); err != nil {
+		return nil, err
+	}
+	rules.ruleSHA256 = digest(data)
 	for i, value := range rules.ProxyPaths {
 		normalized := processPath(value)
 		if !isExecutablePath(normalized) {
@@ -434,7 +470,7 @@ var ruleChecks = []ruleCheck{
 func (r *RuleSet) evaluate(event Event, seen bool) Decision {
 	destination := netip.AddrPortFrom(netip.MustParseAddr(event.DestinationIP), event.DestinationPort)
 	known := r.known[destination]
-	decision := Decision{RuleVersion: r.Version, Hits: []RuleHit{}, Thresholds: Thresholds{reviewThreshold, alertThreshold}}
+	decision := Decision{RuleVersion: r.Version, RuleSHA256: r.ruleSHA256, Hits: []RuleHit{}, Thresholds: Thresholds{reviewThreshold, alertThreshold}}
 	decision.attachDNS(event.dnsMatches)
 	for _, check := range ruleChecks {
 		rule, enabled := r.Rules[check.key]
@@ -457,6 +493,9 @@ func (r *RuleSet) evaluate(event Event, seen bool) Decision {
 		decision.Score += hit.Score
 	}
 	decision.Score = min(decision.Score, 100)
+	if event.Source == sourceLive {
+		r.applyConnectionPolicy(event, destination, &decision)
+	}
 	decision.Status = statusForScore(decision.Score)
 	return decision
 }
