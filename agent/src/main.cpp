@@ -196,6 +196,8 @@ CollectionStats collect(const Cycle& current, const std::string& host, const Opt
             {"dst_ip", connection.destination_ip}, {"dst_port", connection.destination_port},
             {"protocol", "TCP"}, {"source", "live"},
         };
+        if (connection.process_start)
+            event["process_started_at"] = filetime_timestamp(connection.process_start);
         if (options.full) {
             event["capture_mode"] = "full";
             if (connection.source_scope) event["src_scope_id"] = connection.source_scope;

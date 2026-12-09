@@ -601,7 +601,7 @@ onUnmounted(() => {
         <el-button link type="primary" @click="showAudit(exportNotice.export_id)">查看交付记录</el-button>
       </div>
       <div v-if="libraryNotice" class="export-notice">
-        <p role="status">风险样本库已就绪，{{ libraryNotice.sample_count }} 条已确认风险，{{ libraryNotice.matchable_count }} 条可用于匹配</p>
+        <p role="status">风险样本库已就绪，{{ libraryNotice.sample_count }} 条已确认风险，{{ libraryNotice.matchable_count }} 条可用于匹配<template v-if="libraryNotice.revoked_count">，{{ libraryNotice.revoked_count }} 条已撤销</template></p>
         <a class="el-button is-link el-button--primary" :href="libraryNotice.download_url">再次下载</a>
         <el-button link type="primary" @click="showAccess(libraryNotice.id)">访问记录</el-button>
       </div>
@@ -829,6 +829,9 @@ onUnmounted(() => {
           <dt>主机 / PID</dt><dd>{{ detail.host_id }} / {{ detail.pid }}</dd>
           <dt>本地时间</dt><dd><time :datetime="detail.ts_utc">{{ localParts(detail.ts_utc).join(' ') }}</time> · {{ timeZone }}</dd>
           <dt>进程路径</dt><dd>{{ detail.process_path || '不可用' }}</dd>
+          <template v-if="detail.process_started_at">
+            <dt>进程启动时间 UTC</dt><dd><time :datetime="detail.process_started_at">{{ detail.process_started_at }}</time></dd>
+          </template>
           <dt>{{ detail.capture_mode === 'full' ? '本端' : '源地址' }}</dt><dd class="mono">{{ endpoint(detail.src_ip, detail.src_port, detail.src_scope_id) }}</dd>
           <dt>{{ detail.capture_mode === 'full' ? '对端' : '目的地址' }}</dt><dd class="mono">{{ endpoint(detail.dst_ip, detail.dst_port, detail.dst_scope_id) }}</dd>
           <template v-if="detail.capture_mode === 'full'">
@@ -847,6 +850,7 @@ onUnmounted(() => {
                 <summary>查看关联的 DNS 记录</summary>
                 <div v-for="match in detail.dns_matches" :key="match.event_id">
                   {{ match.name }} · <time :datetime="match.ts_utc">{{ localParts(match.ts_utc).join(' ') }}</time>
+                  <span v-if="match.process_verified"> · 同一进程实例</span>
                   <div class="mono cell-secondary">{{ match.event_id }}</div>
                 </div>
               </details>
@@ -867,6 +871,11 @@ onUnmounted(() => {
             <strong>{{ policyLabels[detail.policy_match.kind] }} · {{ detail.policy_match.id }}</strong>
             <p>规则原分 {{ detail.policy_match.score_before_policy }}，最终 {{ detail.score }} 分</p>
             <p>{{ detail.policy_match.reason }}</p>
+            <p v-if="detail.policy_match.expires_at">有效期至 {{ detail.policy_match.expires_at }}</p>
+          </div>
+          <div v-if="detail.warninglist_matches?.length" class="observation-explainer">
+            <strong>MISP 对端参考</strong>
+            <p v-for="match in detail.warninglist_matches" :key="match.sha256">{{ match.entry }} · {{ match.name }} · {{ match.version }}</p>
           </div>
           <ul v-if="detail.hits.length" class="rule-list">
             <li v-for="hit in detail.hits" :key="hit.id"><code>{{ hit.id }}</code><span>{{ hit.name }}<small v-if="hit.reason"> · {{ hit.reason }}</small></span><strong>+{{ hit.score }}</strong></li>

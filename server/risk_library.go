@@ -3,23 +3,32 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/oklog/ulid/v2"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 const (
 	riskLibraryKind     = "risk_library"
-	riskLibraryVersion  = 1
+	riskLibraryVersion  = 2
+	riskSampleLifetime  = 90 * 24 * time.Hour
 	maxRiskLibraryBytes = 32 << 20
 )
+
+//go:embed risk-library.schema.json
+var riskLibrarySchemaJSON []byte
+
+var riskLibraryValidator = sync.OnceValues(compileRiskLibrarySchema)
 
 var (
 	errNoRiskSamples    = errors.New("没有已确认风险的现场 TCP 样本")
@@ -96,17 +105,24 @@ func (s Store) saveReview(ctx context.Context, id, operator, verdict, note strin
 }
 
 type RiskSample struct {
-	EventID string           `json:"event_id"`
-	Match   *ConnectionScope `json:"match,omitempty"`
-	Review  EventReview      `json:"review"`
-	Record  Record           `json:"record"`
+	EventID    string           `json:"event_id"`
+	Match      *ConnectionScope `json:"match,omitempty"`
+	Review     EventReview      `json:"review"`
+	Record     Record           `json:"record"`
+	ValidUntil *time.Time       `json:"valid_until,omitempty"`
 }
 
 type RiskLibrary struct {
-	Version     int          `json:"schema_ver"`
-	ID          string       `json:"library_id"`
-	GeneratedAt time.Time    `json:"generated_at"`
-	Samples     []RiskSample `json:"samples"`
+	Version     int              `json:"schema_ver"`
+	ID          string           `json:"library_id"`
+	GeneratedAt time.Time        `json:"generated_at"`
+	Samples     []RiskSample     `json:"samples"`
+	Revocations []RiskRevocation `json:"revocations,omitempty"`
+}
+
+type RiskRevocation struct {
+	EventID string      `json:"event_id"`
+	Review  EventReview `json:"review"`
 }
 
 type LoadedRiskLibrary struct {
@@ -133,6 +149,32 @@ func riskSampleScope(record Record) *ConnectionScope {
 	return &scope
 }
 
+func compileRiskLibrarySchema() (*jsonschema.Schema, error) {
+	const id = "urn:outbound-demo:risk-library:v2"
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(riskLibrarySchemaJSON))
+	if err != nil {
+		return nil, err
+	}
+	compiler := jsonschema.NewCompiler()
+	compiler.AssertFormat()
+	if err := compiler.AddResource(id, doc); err != nil {
+		return nil, err
+	}
+	return compiler.Compile(id)
+}
+
+func validateRiskLibrarySchema(data []byte) error {
+	validator, err := riskLibraryValidator()
+	if err != nil {
+		return err
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	return validator.Validate(doc)
+}
+
 func loadRiskLibrary(path string) (*LoadedRiskLibrary, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -150,17 +192,33 @@ func loadRiskLibrary(path string) (*LoadedRiskLibrary, error) {
 	if err := decodeJSON(bytes.NewReader(data), &library); err != nil {
 		return nil, err
 	}
-	if library.Version != riskLibraryVersion || !validID(library.ID) || library.GeneratedAt.IsZero() || len(library.Samples) == 0 {
+	if (library.Version != 1 && library.Version != riskLibraryVersion) || !validID(library.ID) || library.GeneratedAt.IsZero() ||
+		(len(library.Samples) == 0 && len(library.Revocations) == 0) || library.Version == 1 && len(library.Revocations) > 0 {
 		return nil, errors.New("风险样本包的版本、ID、时间或样本数无效")
+	}
+	if library.Version == riskLibraryVersion {
+		if err := validateRiskLibrarySchema(data); err != nil {
+			return nil, fmt.Errorf("风险样本包结构无效: %w", err)
+		}
 	}
 	loaded := LoadedRiskLibrary{ID: library.ID, SHA256: digest(data), byDestination: map[string][]RiskSample{}}
 	seen := map[string]bool{}
+	for _, revoked := range library.Revocations {
+		if seen[revoked.EventID] || revoked.Review.At.After(library.GeneratedAt) {
+			return nil, fmt.Errorf("风险样本 %q 的撤销记录重复或时间无效", revoked.EventID)
+		}
+		seen[revoked.EventID] = true
+	}
 	for _, sample := range library.Samples {
 		if !validID(sample.EventID) || seen[sample.EventID] || sample.EventID != sample.Record.ID ||
 			sample.Review.Verdict != "risk" || sample.Review.Revision <= 0 || sample.Review.At.IsZero() ||
 			sample.Review.Operator == "" || sample.Review.Note == "" || sample.Record.Source != sourceLive ||
 			sample.Record.Status != statusForScore(sample.Record.Score) || sample.Record.Event.validate() != nil {
 			return nil, fmt.Errorf("风险样本 %q 缺少有效现场记录或人工确认", sample.EventID)
+		}
+		if library.Version == riskLibraryVersion && (sample.ValidUntil == nil || !sample.ValidUntil.After(sample.Review.At) || sample.Review.At.After(library.GeneratedAt)) ||
+			library.Version == 1 && sample.ValidUntil != nil {
+			return nil, fmt.Errorf("风险样本 %q 的有效期无效", sample.EventID)
 		}
 		seen[sample.EventID] = true
 		if sample.Match != nil {
@@ -177,9 +235,10 @@ func loadRiskLibrary(path string) (*LoadedRiskLibrary, error) {
 
 type RiskLibraryExport struct {
 	Artifact
-	SampleCount int    `json:"sample_count"`
-	Matchable   int    `json:"matchable_count"`
-	DownloadURL string `json:"download_url"`
+	SampleCount  int    `json:"sample_count"`
+	Matchable    int    `json:"matchable_count"`
+	DownloadURL  string `json:"download_url"`
+	RevokedCount int    `json:"revoked_count"`
 }
 
 func (s Store) exportRiskLibrary(ctx context.Context, operator string) (RiskLibraryExport, error) {
@@ -191,25 +250,44 @@ func (s Store) exportRiskLibrary(ctx context.Context, operator string) (RiskLibr
 	rows, err := tx.Query(ctx, `SELECT event_id, `+reviewFields+`, record FROM (
 		SELECT DISTINCT ON (event_id) event_id, `+reviewFields+`, record
 		FROM event_reviews ORDER BY event_id, revision DESC
-	) latest WHERE verdict='risk' ORDER BY event_id`)
+	) latest WHERE verdict='risk' OR EXISTS (
+		SELECT 1 FROM event_reviews previous WHERE previous.event_id=latest.event_id AND previous.verdict='risk' AND previous.revision<latest.revision
+	) ORDER BY event_id`)
 	if err != nil {
 		return RiskLibraryExport{}, err
 	}
-	samples, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (RiskSample, error) {
+	reviewed, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (RiskSample, error) {
 		var sample RiskSample
 		review := &sample.Review
 		err := row.Scan(&sample.EventID, &review.Revision, &review.Verdict, &review.Note, &review.At, &review.Operator, &sample.Record)
 		review.At = review.At.UTC()
-		sample.Match = riskSampleScope(sample.Record)
 		return sample, err
 	})
 	if err != nil {
 		return RiskLibraryExport{}, err
 	}
-	if len(samples) == 0 {
+	if len(reviewed) == 0 {
 		return RiskLibraryExport{}, errNoRiskSamples
 	}
-	library := RiskLibrary{riskLibraryVersion, ulid.Make().String(), time.Now().UTC(), samples}
+	var generatedAt time.Time
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&generatedAt); err != nil {
+		return RiskLibraryExport{}, err
+	}
+	library := RiskLibrary{Version: riskLibraryVersion, ID: ulid.Make().String(), GeneratedAt: generatedAt.UTC(), Samples: []RiskSample{}}
+	matched := 0
+	for _, sample := range reviewed {
+		if sample.Review.Verdict != "risk" {
+			library.Revocations = append(library.Revocations, RiskRevocation{EventID: sample.EventID, Review: sample.Review})
+			continue
+		}
+		validUntil := sample.Review.At.Add(riskSampleLifetime)
+		sample.ValidUntil = &validUntil
+		sample.Match = riskSampleScope(sample.Record)
+		library.Samples = append(library.Samples, sample)
+		if sample.Match != nil && library.GeneratedAt.Before(validUntil) {
+			matched++
+		}
+	}
 	data, err := json.Marshal(library)
 	if err != nil {
 		return RiskLibraryExport{}, err
@@ -225,11 +303,6 @@ func (s Store) exportRiskLibrary(ctx context.Context, operator string) (RiskLibr
 	if err := logAccess(ctx, tx, artifact, "library_exported", operator); err != nil {
 		return RiskLibraryExport{}, err
 	}
-	matched := 0
-	for _, sample := range samples {
-		if sample.Match != nil {
-			matched++
-		}
-	}
-	return RiskLibraryExport{artifact, len(samples), matched, "/v1/risk-library/exports/" + artifact.ID + "/download"}, tx.Commit(ctx)
+	return RiskLibraryExport{Artifact: artifact, SampleCount: len(library.Samples), Matchable: matched,
+		DownloadURL: "/v1/risk-library/exports/" + artifact.ID + "/download", RevokedCount: len(library.Revocations)}, tx.Commit(ctx)
 }

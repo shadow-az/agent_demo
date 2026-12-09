@@ -15,14 +15,15 @@ import (
 )
 
 type ContextFact struct {
-	ID    string       `json:"event_id"`
-	Host  string       `json:"host_id"`
-	Time  time.Time    `json:"ts_utc"`
-	Kind  string       `json:"kind"`
-	PID   uint32       `json:"pid,omitempty"`
-	DNS   *DNSResult   `json:"dns,omitempty"`
-	UDP   *UDPEndpoint `json:"udp,omitempty"`
-	Asset *AssetItem   `json:"asset,omitempty"`
+	ID               string       `json:"event_id"`
+	Host             string       `json:"host_id"`
+	Time             time.Time    `json:"ts_utc"`
+	Kind             string       `json:"kind"`
+	PID              uint32       `json:"pid,omitempty"`
+	ProcessStartedAt *time.Time   `json:"process_started_at,omitempty"`
+	DNS              *DNSResult   `json:"dns,omitempty"`
+	UDP              *UDPEndpoint `json:"udp,omitempty"`
+	Asset            *AssetItem   `json:"asset,omitempty"`
 }
 type DNSResult struct {
 	Name    string   `json:"name"`
@@ -32,9 +33,10 @@ type DNSResult struct {
 }
 
 type DNSAssociation struct {
-	Name string    `json:"name"`
-	ID   string    `json:"event_id"`
-	At   time.Time `json:"ts_utc"`
+	Name            string    `json:"name"`
+	ID              string    `json:"event_id"`
+	At              time.Time `json:"ts_utc"`
+	ProcessVerified bool      `json:"process_verified,omitempty"`
 }
 
 func (d *Decision) attachDNS(matches []DNSAssociation) {
@@ -74,6 +76,9 @@ func (b *ContextBatch) validate() error {
 	for i, e := range b.Events {
 		_, off := e.Time.Zone()
 		valid := validID(e.ID) && validHost(e.Host) && !e.Time.IsZero() && off == 0
+		if e.ProcessStartedAt != nil {
+			valid = valid && e.Kind == "dns" && e.PID != 0 && validProcessStart(e.ProcessStartedAt, e.Time)
+		}
 		switch e.Kind {
 		case "dns":
 			valid = valid && e.DNS != nil && e.UDP == nil && e.Asset == nil
@@ -121,17 +126,20 @@ func dnsCandidates(ctx context.Context, db queries, e Event) ([]DNSAssociation, 
 	if e.Source != "live" || e.PID == 0 {
 		return nil, nil
 	}
-	rows, err := db.Query(ctx, `SELECT DISTINCT ON (name) lower(rtrim(payload#>>'{dns,name}', '.')) AS name, event_id, ts_utc
+	rows, err := db.Query(ctx, `SELECT DISTINCT ON (name) lower(rtrim(payload#>>'{dns,name}', '.')) AS name, event_id, ts_utc,
+	COALESCE((payload->>'process_started_at')::timestamptz = $5::timestamptz, false) AS process_verified
  FROM context_observations WHERE kind='dns' AND host_id=$1 AND pid=$2
  AND ts_utc BETWEEN $3::timestamptz - interval '5 minutes' AND $3::timestamptz
- AND payload#>>'{dns,status}'='0' AND (payload#>'{dns,answers}') ? $4 ORDER BY name, ts_utc DESC, event_id DESC`,
-		e.Host, int64(e.PID), e.Time, netip.MustParseAddr(e.DestinationIP).Unmap().String())
+	AND ($5::timestamptz IS NULL OR ((payload->>'process_started_at') IS NULL AND ts_utc >= date_trunc('milliseconds', $5::timestamptz))
+	     OR (payload->>'process_started_at')::timestamptz = $5::timestamptz)
+ AND payload#>>'{dns,status}'='0' AND (payload#>'{dns,answers}') ? $4 ORDER BY name, process_verified DESC, ts_utc DESC, event_id DESC`,
+		e.Host, int64(e.PID), e.Time, netip.MustParseAddr(e.DestinationIP).Unmap().String(), e.ProcessStartedAt)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (DNSAssociation, error) {
 		var match DNSAssociation
-		err := row.Scan(&match.Name, &match.ID, &match.At)
+		err := row.Scan(&match.Name, &match.ID, &match.At, &match.ProcessVerified)
 		match.At = match.At.UTC()
 		return match, err
 	})

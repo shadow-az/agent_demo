@@ -37,11 +37,13 @@ const (
 type Event struct {
 	dnsMatches       []DNSAssociation
 	dnsRisk          string
+	policyTime       time.Time
 	ID               string          `json:"event_id"`
 	Host             string          `json:"host_id"`
 	Time             time.Time       `json:"ts_utc"`
 	PID              uint32          `json:"pid"`
 	Process          *string         `json:"process_path"`
+	ProcessStartedAt *time.Time      `json:"process_started_at,omitempty"`
 	SourceIP         string          `json:"src_ip"`
 	SourcePort       uint16          `json:"src_port"`
 	DestinationIP    string          `json:"dst_ip"`
@@ -102,17 +104,25 @@ type RuleHit struct {
 }
 
 type Decision struct {
-	AssessmentBatch string           `json:"assessment_batch_id,omitempty"`
-	Domains         []string         `json:"dns_candidates,omitempty"`
-	DNSMatches      []DNSAssociation `json:"dns_matches,omitempty"`
-	RuleVersion     string           `json:"rule_version"`
-	RuleSHA256      string           `json:"rule_sha256,omitempty"`
-	Policy          *PolicyMatch     `json:"policy_match,omitempty"`
-	EnabledRules    []string         `json:"enabled_rules,omitempty"`
-	Hits            []RuleHit        `json:"hits"`
-	Score           int              `json:"score"`
-	Status          string           `json:"status"`
-	Thresholds      Thresholds       `json:"thresholds"`
+	AssessmentBatch string             `json:"assessment_batch_id,omitempty"`
+	Domains         []string           `json:"dns_candidates,omitempty"`
+	DNSMatches      []DNSAssociation   `json:"dns_matches,omitempty"`
+	RuleVersion     string             `json:"rule_version"`
+	RuleSHA256      string             `json:"rule_sha256,omitempty"`
+	Policy          *PolicyMatch       `json:"policy_match,omitempty"`
+	Inputs          *AssessmentInputs  `json:"assessment_inputs,omitempty"`
+	Warninglists    []WarninglistMatch `json:"warninglist_matches,omitempty"`
+	EnabledRules    []string           `json:"enabled_rules,omitempty"`
+	Hits            []RuleHit          `json:"hits"`
+	Score           int                `json:"score"`
+	Status          string             `json:"status"`
+	Thresholds      Thresholds         `json:"thresholds"`
+}
+
+type AssessmentInputs struct {
+	DestinationSeen bool      `json:"destination_seen"`
+	HostDNSRisk     string    `json:"host_dns_risk,omitempty"`
+	PolicyTime      time.Time `json:"policy_time,omitempty"`
 }
 
 func (e Event) fullAssessmentExclusion() string {
@@ -167,9 +177,12 @@ type ruleDefinition struct {
 
 type RuleSet struct {
 	Version           string                    `yaml:"version"`
+	ScoringProfile    string                    `yaml:"scoring_profile"`
+	WarninglistPaths  []string                  `yaml:"warninglist_paths"`
 	CommonPorts       []uint16                  `yaml:"common_ports"`
 	RemotePorts       []uint16                  `yaml:"remote_control_ports"`
 	RemoteProcesses   []string                  `yaml:"remote_control_processes"`
+	RemotePaths       []string                  `yaml:"remote_control_paths"`
 	OperationsHosts   []string                  `yaml:"it_operations_hosts"`
 	BusinessGroups    []BusinessGroup           `yaml:"business_groups"`
 	ProxyProcesses    []string                  `yaml:"proxy_processes"`
@@ -188,6 +201,7 @@ type RuleSet struct {
 	doh               map[netip.AddrPort]bool
 	ruleSHA256        string
 	loadedLibrary     *LoadedRiskLibrary
+	warninglists      []warninglist
 }
 
 type BusinessGroup struct {
@@ -325,6 +339,13 @@ func (e *Event) validate() error {
 		return errors.New("ts_utc 必须为 UTC 时间")
 	}
 	e.Time = e.Time.UTC()
+	processObservedAt := e.Time
+	if e.TCP != nil && e.TCP.Opened != nil && e.TCP.Opened.Before(processObservedAt) {
+		processObservedAt = *e.TCP.Opened
+	}
+	if !validProcessStart(e.ProcessStartedAt, processObservedAt) {
+		return errors.New("process_started_at 必须为观测时已存在的 UTC 进程启动时间")
+	}
 	if e.PID == 0 || e.SourcePort == 0 || e.DestinationPort == 0 || e.Protocol != "TCP" {
 		return errors.New("需要有效的 PID、TCP 协议和两端端口")
 	}
@@ -343,6 +364,14 @@ func (e *Event) validate() error {
 	return nil
 }
 
+func validProcessStart(start *time.Time, observedAt time.Time) bool {
+	if start == nil {
+		return true
+	}
+	_, offset := start.Zone()
+	return offset == 0 && !start.IsZero() && !start.Truncate(time.Millisecond).After(observedAt)
+}
+
 func loadRules(path string) (*RuleSet, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -359,6 +388,13 @@ func loadRules(path string) (*RuleSet, error) {
 	}
 	if strings.TrimSpace(rules.Version) == "" || len(rules.Rules) == 0 {
 		return nil, errors.New("规则包需要版本和至少一条规则")
+	}
+	if rules.ScoringProfile != "" && rules.ScoringProfile != "evidence" {
+		return nil, fmt.Errorf("未知评分方式 %q", rules.ScoringProfile)
+	}
+	rules.warninglists, err = loadWarninglists(path, rules.WarninglistPaths)
+	if err != nil {
+		return nil, fmt.Errorf("读取误报参考列表: %w", err)
 	}
 	for key, rule := range rules.Rules {
 		if !slices.ContainsFunc(ruleChecks, func(check ruleCheck) bool { return check.key == key }) {
@@ -389,12 +425,14 @@ func loadRules(path string) (*RuleSet, error) {
 		return nil, err
 	}
 	rules.ruleSHA256 = digest(data)
-	for i, value := range rules.ProxyPaths {
-		normalized := processPath(value)
-		if !isExecutablePath(normalized) {
-			return nil, fmt.Errorf("代理路径必须是完整 exe 路径 %q", value)
+	for _, paths := range [][]string{rules.ProxyPaths, rules.RemotePaths} {
+		for i, value := range paths {
+			normalized := processPath(value)
+			if !isExecutablePath(normalized) {
+				return nil, fmt.Errorf("工具路径必须是完整 exe 路径 %q", value)
+			}
+			paths[i] = normalized
 		}
-		rules.ProxyPaths[i] = normalized
 	}
 	for _, list := range [][]string{rules.CloudDomains, rules.BusinessDomains} {
 		for i, v := range list {
@@ -461,7 +499,7 @@ var ruleChecks = []ruleCheck{
 			return false
 		}
 		name := strings.ToLower(path.Base(strings.ReplaceAll(*e.Process, `\`, "/")))
-		return slices.Contains(r.RemoteProcesses, name)
+		return slices.Contains(r.RemoteProcesses, name) || slices.Contains(r.RemotePaths, processPath(*e.Process))
 	}},
 	{"r05", "R-05", func(_ *RuleSet, e Event, _, _ bool) bool { return e.dnsRisk != "" }},
 	{"r06", "R-06", func(_ *RuleSet, _ Event, known, seen bool) bool { return !known && !seen }},
@@ -472,6 +510,17 @@ func (r *RuleSet) evaluate(event Event, seen bool) Decision {
 	known := r.known[destination]
 	decision := Decision{RuleVersion: r.Version, RuleSHA256: r.ruleSHA256, Hits: []RuleHit{}, Thresholds: Thresholds{reviewThreshold, alertThreshold}}
 	decision.attachDNS(event.dnsMatches)
+	if event.Source == sourceLive {
+		if event.policyTime.IsZero() {
+			event.policyTime = time.Now().UTC()
+		}
+		decision.Inputs = &AssessmentInputs{DestinationSeen: seen, HostDNSRisk: event.dnsRisk, PolicyTime: event.policyTime}
+		decision.Warninglists = r.warninglistMatches(destination.Addr())
+	}
+	if r.ScoringProfile == "evidence" {
+		event.dnsRisk = linkedDNSRisk(event.dnsMatches)
+	}
+	rarityIndex := -1
 	for _, check := range ruleChecks {
 		rule, enabled := r.Rules[check.key]
 		if !enabled {
@@ -488,6 +537,29 @@ func (r *RuleSet) evaluate(event Event, seen bool) Decision {
 		}
 		if check.key == "r05" {
 			hit.Reason = event.dnsRisk
+		}
+		if r.ScoringProfile == "evidence" {
+			switch check.key {
+			case "r01", "r06":
+				if rarityIndex < 0 {
+					rarityIndex = len(decision.Hits)
+				} else if previous := &decision.Hits[rarityIndex]; hit.Score > previous.Score {
+					decision.Score -= previous.Score
+					previous.Score, previous.Reason = 0, "与同一目的端点的首次访问线索合并计分"
+				} else {
+					hit.Score, hit.Reason = 0, "与同一目的端点的非常规端口线索合并计分"
+				}
+			case "r02", "r04":
+				paths := r.RemotePaths
+				if check.key == "r02" {
+					paths = r.ProxyPaths
+				}
+				if event.ProcessStartedAt == nil || event.Process == nil || !slices.Contains(paths, processPath(*event.Process)) {
+					hit.Score, hit.Reason = min(hit.Score, 20), "端口或进程名称线索，尚无指定路径及进程实例共同支持"
+				} else {
+					hit.Reason = "命中指定工具路径，并采集到进程实例启动时间"
+				}
+			}
 		}
 		decision.Hits = append(decision.Hits, hit)
 		decision.Score += hit.Score

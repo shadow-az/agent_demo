@@ -60,6 +60,8 @@ CollectionStats collect_full(const Cycle &sockets, unsigned successful, std::vec
                    {"protocol", "TCP"},
                    {"source", "live"},
                    {"capture_mode", "full"}};
+            if (c.process_start)
+                row["process_started_at"] = filetime_timestamp(c.process_start);
             if (c.source_scope)
                 row["src_scope_id"] = c.source_scope;
             if (c.destination_scope)

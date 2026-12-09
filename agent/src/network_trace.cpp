@@ -121,6 +121,8 @@ struct NetworkTrace::Session {
                              {"query_type", dns_number(r, L"QueryType")},
                              {"status", dns_number(r, L"QueryStatus")},
                              {"answers", answers}}}};
+        if (const auto start = resolve_process_start(r.EventHeader.ProcessId, r.EventHeader.TimeStamp.QuadPart))
+            row["process_started_at"] = filetime_timestamp(start);
         std::lock_guard<std::mutex> guard(lock);
         if (dns.size() < 4096)
             dns.push_back(std::move(row));

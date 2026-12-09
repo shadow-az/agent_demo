@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:outbound-demo:risk-library:v2",
+  "title": "TCP 风险样本库 v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_ver", "library_id", "generated_at", "samples"],
+  "properties": {
+    "schema_ver": {"const": 2},
+    "library_id": {"$ref": "#/$defs/id"},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "samples": {"type": "array", "items": {"$ref": "#/$defs/sample"}},
+    "revocations": {"type": "array", "items": {"$ref": "#/$defs/revocation"}}
+  },
+  "anyOf": [
+    {"properties": {"samples": {"minItems": 1}}},
+    {"required": ["revocations"], "properties": {"revocations": {"minItems": 1}}}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"},
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "verdict", "note", "reviewed_at", "operator"],
+      "properties": {
+        "revision": {"type": "integer", "minimum": 1},
+        "verdict": {"enum": ["risk", "trusted", "uncertain"]},
+        "note": {"type": "string", "minLength": 1},
+        "reviewed_at": {"type": "string", "format": "date-time"},
+        "operator": {"type": "string", "minLength": 1}
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host_id", "process_path", "destination"],
+      "properties": {
+        "host_id": {"type": "string", "minLength": 1},
+        "process_path": {"type": "string", "minLength": 1},
+        "destination": {"type": "string", "minLength": 1},
+        "domain": {"type": "string", "minLength": 1}
+      }
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "review", "record", "valid_until"],
+      "properties": {
+        "event_id": {"$ref": "#/$defs/id"},
+        "valid_until": {"type": "string", "format": "date-time"},
+        "match": {"$ref": "#/$defs/scope"},
+        "review": {"allOf": [{"$ref": "#/$defs/review"}, {"properties": {"verdict": {"const": "risk"}}}]},
+        "record": {
+          "type": "object",
+          "required": ["event_id", "host_id", "ts_utc", "pid", "dst_ip", "dst_port", "source", "status", "score"],
+          "properties": {
+            "event_id": {"$ref": "#/$defs/id"},
+            "ts_utc": {"type": "string", "format": "date-time"},
+            "source": {"const": "live"},
+            "status": {"enum": ["normal", "review", "alert"]},
+            "score": {"type": "integer", "minimum": 0, "maximum": 100}
+          }
+        }
+      }
+    },
+    "revocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "review"],
+      "properties": {
+        "event_id": {"$ref": "#/$defs/id"},
+        "review": {"allOf": [{"$ref": "#/$defs/review"}, {"properties": {"verdict": {"enum": ["trusted", "uncertain"]}}}]}
+      }
+    }
+  }
+}

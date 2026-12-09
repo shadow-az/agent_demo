@@ -31,14 +31,18 @@ struct Process {
     std::optional<std::string> path;
 };
 
+std::uint64_t process_start_time(HANDLE handle) {
+    FILETIME start{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(handle, &start, &exit, &kernel, &user))
+        return 0;
+    return (static_cast<std::uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
+}
+
 Process process_metadata(DWORD pid) {
     HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!handle) return {};
-    FILETIME start{}, exit{}, kernel{}, user{};
     Process metadata;
-    if (GetProcessTimes(handle, &start, &exit, &kernel, &user)) {
-        metadata.start = (static_cast<std::uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
-    }
+    metadata.start = process_start_time(handle);
     std::wstring path(32768, L'\0');
     DWORD chars = static_cast<DWORD>(path.size());
     const BOOL found = QueryFullProcessImageNameW(handle, 0, path.data(), &chars);
@@ -63,6 +67,15 @@ void resolve_process(Connection& c, std::uint64_t observed_ticks) {
         c.process_start = info.start;
         c.process_path = info.path;
     }
+}
+
+std::uint64_t resolve_process_start(std::uint32_t pid, std::uint64_t observed_ticks) {
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!handle)
+        return 0;
+    const auto start = process_start_time(handle);
+    CloseHandle(handle);
+    return start <= observed_ticks ? start : 0;
 }
 
 Target parse_target(const std::string& ip, std::uint16_t port) {

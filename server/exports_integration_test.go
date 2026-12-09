@@ -634,6 +634,31 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		}
 	})
 
+	t.Run("DNS correlation separates reused PIDs", func(t *testing.T) {
+		at := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+		currentStart := at.Add(-time.Minute)
+		previousStart := at.Add(-2 * time.Minute)
+		name := strings.Repeat("a", 42) + ".example.test"
+		fields := []ContextFact{
+			{ID: ulid.Make().String(), Host: "dns-process-test", Time: at.Add(-10 * time.Second), Kind: "dns", PID: 2400, ProcessStartedAt: &currentStart,
+				DNS: &DNSResult{Name: name, Type: 1, Answers: []string{"192.0.2.65"}}},
+			{ID: ulid.Make().String(), Host: "dns-process-test", Time: at.Add(-90 * time.Second), Kind: "dns", PID: 2400, ProcessStartedAt: &previousStart,
+				DNS: &DNSResult{Name: "previous.example.test", Type: 1, Answers: []string{"192.0.2.65"}}},
+		}
+		request("POST", "/v1/events", ContextBatch{ID: ulid.Make().String(), Schema: 3, Agent: "context-instance-test", Events: fields}, 200)
+		event := Event{ID: ulid.Make().String(), Host: "dns-process-test", Time: at, PID: 2400, ProcessStartedAt: &currentStart,
+			SourceIP: "192.0.2.60", SourcePort: 50100, DestinationIP: "192.0.2.65", DestinationPort: 443, Protocol: "TCP", Source: sourceLive,
+			CaptureMode: captureFull, TCP: &TCPObservation{OpenKind: "connect", Opened: &at}}
+		field, err := loadRules("../rules/field.yaml")
+		check(t, err)
+		_, err = store.ingest(ctx, Batch{ID: ulid.Make().String(), Schema: 2, AgentVersion: "tcp-instance-test", Events: []Event{event}}, field)
+		check(t, err)
+		got := readResponse[Record](t, request("GET", "/v1/events/"+event.ID, nil, 200))
+		if got.Score != 45 || got.Status != "review" || len(got.DNSMatches) != 1 || !got.DNSMatches[0].ProcessVerified || got.DNSMatches[0].ID != fields[0].ID {
+			t.Fatalf("process-specific DNS evidence missing from persisted decision: %+v", got)
+		}
+	})
+
 	t.Run("reviewed risk export and library reuse", func(t *testing.T) {
 		const exports = "/v1/risk-library/exports"
 		request("POST", exports, map[string]any{}, 409)
@@ -691,7 +716,20 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		request("PUT", reviewPath, payload, 409)
 		payload["previous_revision"] = first.Revision
 		request("PUT", reviewPath, payload, 200)
-		request("POST", exports, map[string]any{}, 409)
+		revokedRun := readResponse[RiskLibraryExport](t, request("POST", exports, map[string]any{}, 201))
+		revokedBytes := download(revokedRun.DownloadURL, revokedRun.SHA256)
+		var revokedBundle RiskLibrary
+		check(t, json.Unmarshal(revokedBytes, &revokedBundle))
+		if revokedRun.SampleCount != 0 || revokedRun.Matchable != 0 || revokedRun.RevokedCount != 1 ||
+			len(revokedBundle.Revocations) != 1 || revokedBundle.Revocations[0].EventID != e.ID {
+			t.Fatalf("withdrawal export missing sample lineage: %+v", revokedBundle)
+		}
+		check(t, os.WriteFile(filepath.Join(dir, "library.json"), revokedBytes, 0600))
+		withoutRevoked, err := loadRules(config)
+		check(t, err)
+		if decision := withoutRevoked.evaluate(incoming, true); decision.Policy != nil || decision.Score != 0 {
+			t.Fatalf("withdrawn library sample still matches: %+v", decision)
+		}
 		if !bytes.Equal(packageBytes, download(packageRun.DownloadURL, packageRun.SHA256)) {
 			t.Fatal("later review rewrote an already exported package")
 		}

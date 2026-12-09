@@ -30,4 +30,5 @@ struct Target {
 
 Target parse_target(const std::string& ip, std::uint16_t port);
 void resolve_process(Connection& connection, std::uint64_t observed_ticks);
+std::uint64_t resolve_process_start(std::uint32_t pid, std::uint64_t observed_ticks);
 std::vector<Connection> snapshot(int family, const std::optional<Target>& target, std::uint16_t gateway_port);

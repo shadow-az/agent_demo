@@ -1,0 +1,2 @@
+# Keep upstream snapshot bytes stable so their SHA-256 values are reproducible.
+public-dns-*.json -text

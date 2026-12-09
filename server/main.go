@@ -29,12 +29,14 @@ func main() {
 			err = serve(os.Args[2:])
 		case "replay":
 			err = replay(os.Args[2:])
+		case "backtest":
+			err = backtest(os.Args[2:])
 		case "inventory":
 			err = assetWorker(os.Args[2:])
 		case "verify-evidence":
 			err = verifyEvidence(os.Args[2:])
 		default:
-			err = errors.New("可用命令：serve、replay、verify-evidence")
+			err = errors.New("可用命令：serve、replay、backtest、inventory、verify-evidence")
 		}
 	}
 	if err != nil && !errors.Is(err, flag.ErrHelp) {

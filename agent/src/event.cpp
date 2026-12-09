@@ -44,3 +44,14 @@ std::string timestamp(Clock::time_point now) {
     std::snprintf(fraction, sizeof(fraction), ".%03dZ", static_cast<int>(milliseconds));
     return std::string(date) + fraction;
 }
+
+std::string filetime_timestamp(std::uint64_t ticks) {
+    constexpr std::uint64_t epoch = 116444736000000000ULL;
+    constexpr std::uint64_t ticks_per_second = 10000000;
+    const auto seconds = std::chrono::seconds((ticks - epoch) / ticks_per_second);
+    auto result = timestamp(Clock::time_point(seconds));
+    char fraction[8]{};
+    std::snprintf(fraction, sizeof(fraction), "%06uZ", static_cast<unsigned>((ticks % ticks_per_second) / 10));
+    result.replace(result.size() - 4, 4, fraction);
+    return result;
+}

@@ -39,6 +39,8 @@ Schema 1 沿用既有字段和幂等口径。Schema 2 用于现场全机 TCP，�
 
 `POST /v1/risk-library/exports` 接收 `{}`，生成版本化 JSON 数据包并返回下载地址、样本数、可匹配样本数和 SHA-256。包内只收录最新结论为 `risk` 的现场记录，已有包的内容按原下载 ID 固定。可匹配条目使用已确认事件的主机、完整进程路径、目的 IP、端口，以及采集到的唯一 DNS 候选（如有）。加载后命中条目按至少 40 分提供待研判依据。
 
+v2 包内的 `samples` 保存风险样本，`valid_until` 为人工复核后 90 天。曾判为风险且最新复核改判的事件通过 `revocations` 提供事件 ID 和改判修订，导出回复中的 `revoked_count` 给出条数。只有撤销记录时也能导出。网关加载一个完整版本，替换路径并重启后采用该版本的可命中条目。v1 包仍可加载。字段约定见 [JSON Schema](../server/risk-library.schema.json)。
+
 ## DNS、UDP 和资产的观测粒度
 
 `POST /v1/events` 的 Schema 3 接收以下三类观测。每项有 `event_id`、`host_id`、`ts_utc` 和 `kind`，入库保留首次接收批次。重传去重，同 ID 内容冲突会拒绝整批。
@@ -56,3 +58,5 @@ Schema 1 沿用既有字段和幂等口径。Schema 2 用于现场全机 TCP，�
 `group` 可在 DNS 中筛选 `answered`（成功且采集到 IP）、`no_ip`（成功但未采集到 IP）或 `failed`（Windows 返回非零状态码）。UDP 可按 `any_address`（通配地址）、`loopback`（本机回环）或 `specific`（指定本机地址）筛选。分组条件在翻页前应用，不改变原始记录。
 
 判定时，根据同主机、PID、目的 IP 和之前 5 分钟内已入库的 DNS 成功答案生成候选。固定目标使用事件时间，全机使用 ETW 建立时间。匹配依据随判定保留 DNS 事件 ID、域名和观测时间，判定完成后到达的 DNS 记录仍可独立查询。尚未判定、且方向非入站的全机详情可显示查询时已入库的 DNS 候选。三类观测各自在自己的粒度上计数。
+
+TCP 及 DNS 观测可附带可选的 UTC `process_started_at`。两边启动时间相同才记录 `dns_matches[].process_verified`，已知启动时间冲突的候选排除。候选评分使用该标记和唯一目标域名判定 R-05。新判定保存 `assessment_inputs` 和用于复核的 `warninglist_matches`，证据包随原判定保存。`backtest` 读取现场归档或其快照，在独立输出中比较原判定和候选规则。

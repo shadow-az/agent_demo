@@ -7,6 +7,7 @@
 using Clock = std::chrono::system_clock;
 std::string ulid(Clock::time_point now);
 std::string timestamp(Clock::time_point now);
+std::string filetime_timestamp(std::uint64_t ticks);
 
 constexpr std::uintmax_t queue_limit = 200u * 1024u * 1024u;
 

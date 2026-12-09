@@ -71,6 +71,18 @@ func highEntropyLabel(label string) bool {
 	return entropy >= 3.8
 }
 
+func linkedDNSRisk(matches []DNSAssociation) string {
+	if len(matches) != 1 || !matches[0].ProcessVerified {
+		return ""
+	}
+	var linked dnsHour
+	linked.addName(matches[0].Name)
+	if reason := linked.reasons(); reason != "" {
+		return fmt.Sprintf("同一进程实例的唯一目标 DNS（%s）: %s", matches[0].ID, reason)
+	}
+	return ""
+}
+
 // Freeze the assessment from the two complete UTC hours before the TCP event.
 func assessDNSRisk(ctx context.Context, db queries, event Event, doh map[netip.AddrPort]bool) (string, error) {
 	if event.Source != "live" {

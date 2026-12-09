@@ -85,6 +85,21 @@ risk_library_path: ''
 
 黑名单命中后为 100 分，优先于白名单。白名单须同时匹配主机、完整进程路径及目的 IP 和端口，命中后为普通且保留原规则命中。两个名单均可增加 `domain`，要求已有唯一、精确匹配的 DNS 候选。黑名单可增加 `host_id` 和 `process_path` 限定范围。同一名单内多条符合时使用配置顺序第一条。IPv6 目的地址使用 `[IPv6]:端口` 格式。已有 `business_groups` 仍按 R-01 减 20 分。
 
+名单可填写 `expires_at: "2027-03-01T00:00:00Z"`，网关从该 UTC 时刻起停止应用这条名单。风险样本包 v2 使用 [JSON Schema](server/risk-library.schema.json)，以复核时间为起点保留 90 天的自动匹配有效期。复核将风险改为可信或证据不足时，新包带上撤销记录。切换网关的 `risk_library_path` 至新包并重启后，后续判定采用新版本。
+
+### 真实连接回测与候选评分
+
+`rules/field.yaml` 是待验证的候选评分。它合并非常规端口与首次访问的分值，在远控和代理规则中区分端口、名称与进程实例证据，仅对能关联到同一进程实例和唯一目标的 DNS 候选计异常分。MISP 公共 DNS 命中保留为参考标签和快照摘要。业务豁免由精确白名单给出。双击默认入口仍加载 `rules/demo.yaml`。
+
+项目 PostgreSQL 运行时，回测以只读事务从已判定的全机出站记录抽样。先选已复核记录，再尽量覆盖不同的主机、进程和对端。CSV 提供逐条分数和状态对照，JSON 保存命中细目及人工标签。样本文件含本机连接信息，建议留在忽略目录 `.demo` 下。
+
+```powershell
+& .\.demo\gateway.exe backtest -per-status 20 -snapshot .demo\backtest-input.json -output .demo\backtest-report.json -csv .demo\backtest.csv
+& .\.demo\gateway.exe backtest -input .demo\backtest-input.json -output .demo\backtest-repeat.json
+```
+
+可用 `-baseline` 指定现场历史对应的规则 YAML，例如 `demo-4` 可从提交 `486a37e` 的 `rules/demo.yaml` 取出。回测优先使用归档的原判定、目的地址历史及 DNS 候选。历史缺项在报告中标记，人工未研判的记录标记为 `unreviewed`。候选配置可通过网关的 `serve -rules rules/field.yaml` 在测试环境加载。
+
 在「连接事件」的现场 TCP 详情中点「记录研判」，填写结论和依据。页面的「导出风险样本库」打包所有最新结论为「确认有风险」的现场记录，记录原事件、规则判定、研判依据和匹配范围。将下载的 JSON 路径写入 `risk_library_path` 后重启网关。相对路径以规则文件所在目录为准。同主机、进程、目的端点及可用的唯一域名匹配时，参考命中把分数至少提高到 40 分，原有规则仍可升为预警。进程路径缺失的确认样本可留作证据。已导出的样本包保留生成时的结论，改判后可重新导出。
 
 ### DNS、UDP 与资产观测

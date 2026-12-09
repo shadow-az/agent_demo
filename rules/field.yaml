@@ -1,0 +1,30 @@
+version: field-evidence-1
+scoring_profile: evidence
+warninglist_paths:
+  - warninglists/public-dns-v4.json
+  - warninglists/public-dns-v6.json
+common_ports: [53, 80, 123, 443]
+remote_control_ports: [3389, 5900]
+remote_control_processes: [mstsc.exe, anydesk.exe, teamviewer.exe]
+remote_control_paths: []
+it_operations_hosts: []
+business_groups: []
+proxy_processes: [clash.exe, mihomo.exe, v2ray.exe, xray.exe]
+proxy_paths: []
+authorized_proxies: []
+cloud_domains: [drive.example.test]
+business_domains: [office.drive.example.test]
+doh_endpoints: []
+known_destinations:
+  - 192.0.2.10:443
+  - 192.0.2.30:3389
+allowlist: []
+denylist: []
+risk_library_path: ""
+rules:
+  r01: {name: 非常规端口, score: 15}
+  r02: {name: 代理与隧道, score: 35}
+  r03: {name: 云盘与网盘, score: 25}
+  r04: {name: 远程控制, score: 35}
+  r05: {name: 同一进程实例的 DNS 异常, score: 35}
+  r06: {name: 新目的地址, score: 10}
