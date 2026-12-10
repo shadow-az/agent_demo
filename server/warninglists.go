@@ -11,11 +11,12 @@ import (
 )
 
 type WarninglistMatch struct {
-	Name    string `json:"name"`
-	Version int    `json:"version"`
-	SHA256  string `json:"sha256"`
-	Entry   string `json:"entry,omitempty"`
-	Source  string `json:"source,omitempty"`
+	Name     string `json:"name"`
+	Version  int    `json:"version"`
+	SHA256   string `json:"sha256"`
+	Entry    string `json:"entry,omitempty"`
+	Source   string `json:"source,omitempty"`
+	Category string `json:"category,omitempty"`
 }
 
 type warninglist struct {
@@ -35,10 +36,11 @@ func loadWarninglists(rulesPath string, paths []string) ([]warninglist, error) {
 			return nil, err
 		}
 		var source struct {
-			Name    string   `json:"name"`
-			Version int      `json:"version"`
-			Entries []string `json:"list"`
-			Source  string   `json:"source"`
+			Name     string   `json:"name"`
+			Version  int      `json:"version"`
+			Entries  []string `json:"list"`
+			Source   string   `json:"source"`
+			Category string   `json:"category"`
 		}
 		if err = json.Unmarshal(data, &source); err != nil {
 			return nil, fmt.Errorf("MISP 列表 %s: %w", filename, err)
@@ -47,7 +49,9 @@ func loadWarninglists(rulesPath string, paths []string) ([]warninglist, error) {
 			return nil, fmt.Errorf("MISP 列表 %s 缺少名称、版本或条目", filename)
 		}
 		list := warninglist{
-			info:  WarninglistMatch{Name: source.Name, Version: source.Version, SHA256: digest(data), Source: source.Source},
+			info: WarninglistMatch{
+				Name: source.Name, Version: source.Version, SHA256: digest(data), Source: source.Source, Category: source.Category,
+			},
 			addrs: make(map[netip.Addr]bool, len(source.Entries)),
 		}
 		for _, entry := range source.Entries {

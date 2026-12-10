@@ -43,15 +43,16 @@ v2 包内的 `samples` 保存风险样本，`valid_until` 为人工复核后 90 
 
 ## DNS、UDP 和资产的观测粒度
 
-`POST /v1/events` 的 Schema 3 接收以下三类观测。每项有 `event_id`、`host_id`、`ts_utc` 和 `kind`，入库保留首次接收批次。重传去重，同 ID 内容冲突会拒绝整批。
+`POST /v1/events` 的 Schema 3 接收以下观测。每项有 `event_id`、`host_id`、`ts_utc` 和 `kind`，入库保留首次接收批次。重传去重，同 ID 内容冲突会拒绝整批。
 
 | 种类 | 一条观测描述 | 业务字段 |
 | --- | --- | --- |
 | `dns` | Windows DNS Client ETW 报告的一次查询完成 | 可用的 PID、查询名、查询类型、状态和所有 IP 答案 |
 | `udp_endpoint` | 采样时一个进程的 UDP 本地绑定端点 | PID、本地 IP、端口、IPv6 范围 ID |
 | `asset` | 本次 osquery 快照的一项资产或会话观测 | 类别、进程 PID 和路径、登录账号与类型、USB 设备标识，或软件名和版本等对应字段 |
+| `capture_status` | 主机在一段时间内报告的采集状态 | `capture_status` 内的区间起点、模式、各采集通道状态和检测到的丢失 |
 
-使用 `GET /v1/context` 按 `kind`、可选的 `host_id`、必填的 RFC3339 `from` 和 `to` 查询。`from` 包含在范围内，`to` 为独占上界。范围最多 180 天，按观测时间倒序每页返回 100 条，下一页使用 `next_cursor` 并沿用相同的筛选条件。
+对 DNS、UDP 和资产，使用 `GET /v1/context` 按 `kind`、可选的 `host_id`、必填的 RFC3339 `from` 和 `to` 查询。`from` 包含在范围内，`to` 为独占上界。范围最多 180 天，按观测时间倒序每页返回 100 条，下一页使用 `next_cursor` 并沿用相同的筛选条件。采集状态可随新版线索包查看。
 
 `pid` 精确匹配进程编号，资产查询中匹配进程快照的 PID。`q` 在 DNS 中匹配域名的一部分，在 UDP 中匹配本地 IP 的一部分或完整端口，在资产中匹配名称、版本等属性值的一部分。文字匹配忽略大小写。`asset_category` 可指定 `process`、`login`、`device` 或 `software`。
 
@@ -60,3 +61,13 @@ v2 包内的 `samples` 保存风险样本，`valid_until` 为人工复核后 90 
 判定时，根据同主机、PID、目的 IP 和之前 5 分钟内已入库的 DNS 成功答案生成候选。固定目标使用事件时间，全机使用 ETW 建立时间。匹配依据随判定保留 DNS 事件 ID、域名和观测时间，判定完成后到达的 DNS 记录仍可独立查询。尚未判定、且方向非入站的全机详情可显示查询时已入库的 DNS 候选。三类观测各自在自己的粒度上计数。
 
 TCP 及 DNS 观测可附带可选的 UTC `process_started_at`。两边启动时间相同才记录 `dns_matches[].process_verified`，已知启动时间冲突的候选排除。候选评分使用该标记和唯一目标域名判定 R-05。新判定保存 `assessment_inputs` 和用于复核的 `warninglist_matches`，证据包随原判定保存。`backtest` 读取现场归档或其快照，在独立输出中比较原判定和候选规则。
+
+默认的 `field-evidence-2` 在 `assessment_inputs.destination_history` 保存 R-06 的窗口起止与状态。全机连接按 ETW 建立时间查询，固定目标按观测时间查询。范围为连接发生前 168 小时，终点不含，只查看同来源、同主机和同模式的已判定记录。状态为 `seen_in_window`、`new_in_window` 或 `history_unavailable`，表示已有同端点记录、有可用记录且其中未见本端点、或没有可用历史。窗口中的观测记录仅代表实际已记录的活动。`rule_notes` 提供 R-05 和 R-06 的可读依据。历史回测缺少可用的窗口快照时保留未知。
+
+## 核查范围与采集状态
+
+`capture_status.from_utc` 至顶层 `ts_utc` 表示半开 UTC 区间，单条报告最长一分钟。`capture_mode` 为 `full` 或 `targeted`。固定目标报告须带 `target_ip` 和 `target_port`。`tcp_snapshot`、`tcp_etw`、`dns_etw` 分别描述 TCP 快照、TCP 生命周期与 DNS 采集，取 `collecting`、`stopped` 或 `unknown`。TCP 快照还可为 `partial`，表示全机 IPv4 和 IPv6 中只有一类成功。报告没有进程归属。
+
+`etw_lost` 是该区间报告的共享 ETW 丢失计数增量。`tcp_queue_dropped` 和 `dns_queue_dropped` 是各类采集记录因队列满被丢弃的增量。计数归属于原始报告区间。未检测到可计数丢失的区间仍可能有未观测的数据。
+
+新版线索包的 `evidence_scope.capture_details` 将所选现场记录的主机和采集范围与原查询时间窗相交，保留通道状态、停采、丢失与缺报区间及原始报告。报告彼此冲突时保留冲突证据。包内状态用于复核当时已收到的采集证据，补报后可以按原事件生成新版。历史 ZIP 继续按归档下载。

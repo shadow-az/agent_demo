@@ -37,6 +37,12 @@ var fullAssessmentSchema string
 //go:embed migrations/008_risk_library.sql
 var riskLibrarySchema string
 
+//go:embed migrations/009_lead_packs.sql
+var leadPackSchema string
+
+//go:embed migrations/010_capture_coverage.sql
+var captureCoverageSchema string
+
 var errConflict = errors.New("相同 ID 已存在且内容不同")
 
 type Store struct {
@@ -56,7 +62,7 @@ func (s Store) migrate(ctx context.Context) error {
 		version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`); err != nil {
 		return err
 	}
-	for index, sql := range []string{schema, eventExportsSchema, fullTCPSchema, artifactAccessSchema, contextSchema, dnsWindowsSchema, fullAssessmentSchema, riskLibrarySchema} {
+	for index, sql := range []string{schema, eventExportsSchema, fullTCPSchema, artifactAccessSchema, contextSchema, dnsWindowsSchema, fullAssessmentSchema, riskLibrarySchema, leadPackSchema, captureCoverageSchema} {
 		version := index + 1
 		var applied bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&applied); err != nil {
@@ -196,6 +202,12 @@ func assessEvent(ctx context.Context, db queries, event Event, rules *RuleSet, m
 	if mode == captureFull {
 		event.Time = *event.TCP.Opened
 	}
+	if _, enabled := rules.Rules["r06"]; enabled && rules.FirstSeenHours > 0 {
+		event.destinationHistory, err = readDestinationHistory(ctx, db, event, mode, rules.FirstSeenHours)
+		if err != nil {
+			return Decision{}, err
+		}
+	}
 	event.dnsMatches, err = dnsCandidates(ctx, db, event)
 	if err != nil {
 		return Decision{}, err
@@ -220,6 +232,8 @@ type Filter struct {
 	PID                               int64  `json:",omitempty"`
 	RiskView                          bool   `json:",omitempty"`
 	EventID                           string `json:",omitempty"`
+	DestinationIP                     string `json:",omitempty"`
+	DestinationPort                   int32  `json:",omitempty"`
 }
 
 const eventFilters = `($1::timestamptz IS NULL OR e.ts_utc >= $1)
@@ -230,10 +244,14 @@ const eventFilters = `($1::timestamptz IS NULL OR e.ts_utc >= $1)
 	AND ($7 = '' OR e.peer_scope = $7)
 	AND ($8::bigint = 0 OR e.pid = $8)
 	AND (NOT $9 OR e.status IN ('normal', 'review', 'alert'))
-	AND ($10 = '' OR e.event_id = $10)`
+	AND ($10 = '' OR e.event_id = $10)
+	AND (NULLIF($11, '') IS NULL OR e.destination_ip = NULLIF($11, '')::inet)
+	AND ($12::integer = 0 OR e.destination_port = $12)`
+
+const eventFiltersWithStatus = eventFilters + ` AND ($13 = '' OR e.status = $13)`
 
 func (f Filter) eventArgs() []any {
-	return []any{f.From, f.To, f.Host, f.Source, f.Environment, f.CaptureMode, f.PeerScope, f.PID, f.RiskView, f.EventID}
+	return []any{f.From, f.To, f.Host, f.Source, f.Environment, f.CaptureMode, f.PeerScope, f.PID, f.RiskView, f.EventID, f.DestinationIP, f.DestinationPort}
 }
 
 func (s Store) summary(ctx context.Context, filter Filter) (map[string]int64, error) {
@@ -276,13 +294,13 @@ const recordLineage = `, e.environment, COALESCE(e.peer_scope, ''),
 const selectRecord = `SELECT e.payload, e.decision` + recordLineage
 
 func listRecords(ctx context.Context, db queries, filter Filter, offset int64, limit *int, after *eventCursor) ([]Record, error) {
-	sql := selectRecord + ` WHERE ` + eventFilters + ` AND ($11 = '' OR e.status = $11)`
+	sql := selectRecord + ` WHERE ` + eventFiltersWithStatus
 	args := append(filter.eventArgs(), filter.Status, limit, offset)
 	if after != nil {
-		sql += ` AND (e.ts_utc, e.event_id) < ($14::timestamptz, $15::text)`
+		sql += ` AND (e.ts_utc, e.event_id) < ($16::timestamptz, $17::text)`
 		args = append(args, after.At, after.ID)
 	}
-	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $12 OFFSET $13`, args...)
+	return queryRecords(ctx, db, sql+` ORDER BY e.ts_utc DESC, e.event_id DESC LIMIT $14 OFFSET $15`, args...)
 }
 
 func queryRecords(ctx context.Context, db queries, sql string, args ...any) ([]Record, error) {

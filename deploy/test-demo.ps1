@@ -70,8 +70,8 @@ function Save-VerifiedArtifact($artifact, [string] $filename) {
 }
 
 function Assert-Counts($counts) {
-    if ($counts.normal -ne 1 -or $counts.review -ne 1 -or $counts.alert -ne 2) {
-        throw "Sample totals differ from 1 normal, 1 review and 2 alerts: $(ConvertTo-Json $counts -Compress)"
+    if ([int]$counts.normal -ne 4 -or [int]$counts.review -ne 0 -or [int]$counts.alert -ne 0) {
+        throw "Sample totals differ from 4 normal events: $(ConvertTo-Json $counts -Compress)"
     }
 }
 
@@ -93,6 +93,9 @@ try {
     try {
         $live = @(Wait-ForEvents $targeted 'targeted')
         if ($live[0].dst_ip -ne '127.0.0.1' -or $live[0].dst_port -ne 18081) { throw 'Unexpected targeted endpoint.' }
+        if ($live[0].rule_version -ne 'field-evidence-2' -or $live[0].score -ne 15) {
+            throw 'Targeted events must use the field rule set and keep novelty signals at 15 points.'
+        }
         Invoke-WebRequest $base -UseBasicParsing -TimeoutSec 5 | Out-Null
         Write-Host 'PASS empty database migrations, one-click targeted startup, console and controlled connection'
 
@@ -119,14 +122,14 @@ try {
         }
         Save-VerifiedArtifact $reproduced 'quarter-reproduced.xlsx' | Out-Null
 
-        $alert = (Invoke-RestMethod "$base/v1/events?source=replay&status=alert").events[0]
-        $evidence = Post-Demo "/v1/events/$($alert.event_id)/evidence" @{}
+        $sample = (Invoke-RestMethod "$base/v1/events?source=replay&status=normal").events[0]
+        $evidence = Post-Demo "/v1/events/$($sample.event_id)/evidence" @{}
         $zip = Save-VerifiedArtifact $evidence 'evidence.zip'
         $archive = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
             $reader = [IO.StreamReader]::new($archive.GetEntry('event.json').Open())
             try { $event = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-            if ($event.event_id -ne $alert.event_id) { throw 'ZIP event ID differs from the selected event.' }
+            if ($event.event_id -ne $sample.event_id) { throw 'ZIP event ID differs from the selected event.' }
         } finally { $archive.Dispose() }
         Write-Host 'PASS replay counts, CSV and XLSX download, report reproduction, evidence ID and digests'
     } finally { Stop-Launcher $targeted }

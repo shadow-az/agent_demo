@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -243,6 +244,7 @@ func runBacktest(snapshot backtestSnapshot, baseline, candidate *RuleSet) (backt
 		inputs, seenKnown := frozenBacktestInputs(rec, baseline, baselineMatched)
 		e := rec.Event
 		e.Time, e.dnsMatches, e.dnsRisk = *rec.TCP.Opened, rec.DNSMatches, inputs.HostDNSRisk
+		e.destinationHistory = inputs.DestinationHistory
 		e.policyTime = inputs.PolicyTime
 		if e.policyTime.IsZero() {
 			e.policyTime = e.Time
@@ -267,9 +269,15 @@ func runBacktest(snapshot backtestSnapshot, baseline, candidate *RuleSet) (backt
 			}
 			new.Inputs = nil
 		}
+		var gaps []string
 		if e.ProcessStartedAt == nil {
-			entry.Explanation = "历史记录缺少进程实例，DNS 仅保留原候选"
+			gaps = append(gaps, "历史记录缺少进程实例，DNS 仅保留原候选")
 		}
+		if _, enabled := candidate.Rules["r06"]; enabled && candidate.FirstSeenHours > 0 &&
+			candidate.destinationHistoryState(e) == "" && !candidate.known[netip.AddrPortFrom(netip.MustParseAddr(e.DestinationIP), e.DestinationPort)] {
+			gaps = append(gaps, "历史记录缺少匹配的首次观测窗口快照")
+		}
+		entry.Explanation = strings.Join(gaps, "；")
 		entry.Candidate = &new
 		report.Compared++
 		report.Transitions[rec.Status+" -> "+new.Status]++

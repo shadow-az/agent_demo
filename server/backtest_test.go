@@ -44,7 +44,7 @@ func TestFieldDNSRequiresVerifiedTargetProcess(t *testing.T) {
 	e.Source = sourceLive
 	e.dnsRisk = "unrelated host-wide DNS anomaly"
 	e.dnsMatches = []DNSAssociation{{Name: strings.Repeat("a", 42) + ".example.test", ID: ulid.Make().String()}}
-	if d := field.evaluate(e, true); d.Score != 0 {
+	if d := field.evaluate(e, true); d.Score != 0 || !strings.Contains(d.RuleNotes["R-05"], "缺少同一进程实例") {
 		t.Fatalf("unverified DNS was scored for this connection: %+v", d)
 	}
 	e.dnsMatches[0].ProcessVerified = true
@@ -52,8 +52,66 @@ func TestFieldDNSRequiresVerifiedTargetProcess(t *testing.T) {
 		t.Fatalf("verified DNS evidence missing from decision: %+v", d)
 	}
 	e.dnsMatches = append(e.dnsMatches, DNSAssociation{Name: "other.example.test"})
-	if d := field.evaluate(e, true); d.Score != 0 {
+	if d := field.evaluate(e, true); d.Score != 0 || !strings.Contains(d.RuleNotes["R-05"], "多个 DNS 候选") {
 		t.Fatalf("ambiguous DNS attributed to connection: %+v", d)
+	}
+}
+
+func TestFieldCommunityReferencesKeepOriginalScore(t *testing.T) {
+	field, err := loadRules("../rules/field.yaml")
+	check(t, err)
+	withoutReferences := *field
+	withoutReferences.RemoteToolRefs = nil
+	withoutReferences.warninglists = nil
+
+	for _, fixture := range []struct {
+		name, executable, ip, domain, tool, provider string
+		verified, ambiguous                          bool
+	}{
+		{"AnyDesk with verified DNS", "AnyDesk.EXE", "104.16.0.1", "relay-test.net.anydesk.com.", "AnyDesk", "Cloudflare", true, false},
+		{"TeamViewer with verified DNS", "TeamViewer_Service.exe", "151.101.1.1", "client.teamviewer.com", "TeamViewer", "Fastly", true, false},
+		{"browser viewing a vendor site", "browser.exe", "104.16.0.1", "relay-test.net.anydesk.com", "", "Cloudflare", true, false},
+		{"DNS process not verified", "anydesk.exe", "104.16.0.1", "relay-test.net.anydesk.com", "", "Cloudflare", false, false},
+		{"multiple plausible domains", "anydesk.exe", "104.16.0.1", "relay-test.net.anydesk.com", "", "Cloudflare", true, true},
+		{"domain suffix across a label boundary", "anydesk.exe", "104.16.0.1", "evilnet.anydesk.com", "", "Cloudflare", true, false},
+		{"TeamViewer domain as prefix", "teamviewer.exe", "151.101.1.1", "client.teamviewer.com.example.test", "", "Fastly", true, false},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			e := replayBatch(time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)).Events[0]
+			e.Source, e.DestinationIP = sourceLive, fixture.ip
+			started := e.Time.Add(-time.Minute)
+			process := `C:\Demo\` + fixture.executable
+			e.Process, e.ProcessStartedAt = &process, &started
+			dnsID := ulid.Make().String()
+			e.dnsMatches = []DNSAssociation{{Name: fixture.domain, ID: dnsID, ProcessVerified: fixture.verified}}
+			if fixture.ambiguous {
+				e.dnsMatches = append(e.dnsMatches, DNSAssociation{Name: "other.example.test", ProcessVerified: true})
+			}
+			d := field.evaluate(e, true)
+			baseline := withoutReferences.evaluate(e, true)
+			if d.Score != baseline.Score || d.Status != baseline.Status || d.Policy != nil {
+				t.Fatalf("community references affected the decision: %+v vs %+v", d, baseline)
+			}
+			if len(d.Warninglists) != 1 || !strings.Contains(d.Warninglists[0].Name, fixture.provider) ||
+				d.Warninglists[0].Category != "known" || !strings.Contains(d.Warninglists[0].Entry, "/") {
+				t.Fatalf("missing CDN reference: %+v", d.Warninglists)
+			}
+			if fixture.tool == "" {
+				if len(d.RemoteTools) != 0 {
+					t.Fatalf("matched a tool with insufficient evidence: %+v", d.RemoteTools)
+				}
+				return
+			}
+			if len(d.RemoteTools) != 1 || d.RemoteTools[0].Name != fixture.tool || d.RemoteTools[0].DNSEventID != dnsID ||
+				d.RemoteTools[0].Domain != domainName(fixture.domain) {
+				t.Fatalf("missing same-process tool reference: %+v", d.RemoteTools)
+			}
+			snapshot := leadPackSnapshot{Events: []leadPackEvent{{Record: Record{Event: e, Decision: d}}}}
+			summary := leadPackSummary(snapshot)
+			if !strings.Contains(summary, fixture.provider) || !strings.Contains(summary, d.RemoteTools[0].Source) || !strings.Contains(summary, dnsID) {
+				t.Fatalf("lead summary lost reference provenance: %s", summary)
+			}
+		})
 	}
 }
 

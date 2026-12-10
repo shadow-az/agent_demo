@@ -1,4 +1,5 @@
 #include "capture.hpp"
+#include "capture_status.hpp"
 #include "checkpoint.hpp"
 #include "identity.hpp"
 #include "full_capture.hpp"
@@ -274,6 +275,16 @@ void send_pending(const fs::path& queue, std::uint16_t port) {
         if (retry) delay = std::min(delay * 2, std::chrono::seconds(6h));
     }
 }
+
+CaptureState snapshot_state(unsigned successful, unsigned expected) {
+    if (successful == expected) return CaptureState::collecting;
+    return successful ? CaptureState::partial : CaptureState::stopped;
+}
+
+std::uint64_t loss_delta(std::optional<std::uint64_t> previous, std::optional<std::uint64_t> current) {
+    // When a system counter is unreadable or resets, the next successful read is a new baseline.
+    return previous && current && *current >= *previous ? *current - *previous : 0;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -313,10 +324,25 @@ int wmain(int argc, wchar_t** argv) {
             if (options.full) std::cout << "kernel_network_status=" << network->status() << std::endl;
             if (options.context) std::cout << "dns_etw_status=" << network->dns_status() << std::endl;
         }
+        const auto tcp_etw_state = [&] {
+            return options.full && network->status() == 0 ? CaptureState::collecting : CaptureState::stopped;
+        };
+        const auto dns_etw_state = [&] {
+            return options.context && network->dns_status() == 0 ? CaptureState::collecting : CaptureState::stopped;
+        };
+        const auto read_loss = [&] { return network ? network->loss_counters() : TraceLossCounters{}; };
+        CaptureStatusSpool coverage(options.queue, host, target);
+        auto previous_loss = read_loss();
+        auto previous_tcp_etw = tcp_etw_state();
+        auto previous_dns_etw = dns_etw_state();
+        auto previous_utc = std::chrono::time_point_cast<std::chrono::milliseconds>(Clock::now());
+        auto previous_steady = std::chrono::steady_clock::now();
+        bool previous_complete = true;
         std::thread sender(send_pending, options.queue, options.gateway_port);
         std::string previous_error;
         std::array<std::string, 2> family_errors;
         constexpr std::array<int, 2> families{AF_INET, AF_INET6};
+        const unsigned expected_families = !target ? 3u : (target->family == AF_INET ? 1u : 2u);
         auto next_udp=std::chrono::steady_clock::now();
         while (running.load() && !launcher.ended()) {
             const auto start = std::chrono::steady_clock::now();
@@ -350,6 +376,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
                 checkpoint.recover();
+                std::size_t dns_queue_dropped = 0;
                 if(options.context){
                     import_assets(options.queue);
                     auto facts=network->drain_dns();
@@ -361,6 +388,7 @@ int wmain(int argc, wchar_t** argv) {
                         }
                     }
                     auto saved=spool_context(facts,host,options.queue);
+                    dns_queue_dropped = saved.dns_queue_dropped;
                     if(saved.written||saved.queue_full)std::cout<<"context_written="<<saved.written<<" context_queue_full="<<saved.queue_full<<std::endl;
                 }
                 CollectionStats stats;
@@ -371,6 +399,33 @@ int wmain(int argc, wchar_t** argv) {
                     reconcile(active, current, successful);
                     stats = collect(current, host, options, active, checkpoint);
                 }
+                const auto cumulative = read_loss();
+                const auto tcp_etw = tcp_etw_state();
+                const auto dns_etw = dns_etw_state();
+                const auto now = std::chrono::time_point_cast<std::chrono::milliseconds>(Clock::now());
+                const auto steady_now = std::chrono::steady_clock::now();
+                const auto wall_gap = now - previous_utc;
+                const auto steady_gap = steady_now - previous_steady;
+                const bool consistent_clock = wall_gap > 0ms && wall_gap - steady_gap <= 1s && steady_gap - wall_gap <= 1s;
+                const bool contiguous = previous_complete && consistent_clock && wall_gap <= 6s && steady_gap <= 6s;
+                const auto unknown = CaptureState::unknown;
+                const CaptureInterval interval{
+                    previous_utc, now,
+                    {contiguous ? snapshot_state(successful, expected_families) : unknown,
+                     contiguous && tcp_etw == previous_tcp_etw ? tcp_etw : unknown,
+                     contiguous && dns_etw == previous_dns_etw ? dns_etw : unknown},
+                    loss_delta(previous_loss.discarded, cumulative.discarded) +
+                        loss_delta(previous_loss.events, cumulative.events) + loss_delta(previous_loss.buffers, cumulative.buffers),
+                    stats.queue_full, dns_queue_dropped,
+                };
+                previous_loss = cumulative;
+                previous_tcp_etw = tcp_etw;
+                previous_dns_etw = dns_etw;
+                previous_utc = now;
+                previous_steady = steady_now;
+                if (contiguous || (consistent_clock && interval.has_loss())) coverage.record(interval);
+                else coverage.flush();
+                previous_complete = true;
                 if (options.full || stats.queue_full) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
                     std::cout << ("sample_ms=" + std::to_string(ms) + " ipv4=" + std::to_string(successful & 1u) +
@@ -379,16 +434,23 @@ int wmain(int argc, wchar_t** argv) {
                                   " queue_full=" + std::to_string(stats.queue_full) +
                                   " queue_bytes=" + std::to_string(stats.queue_bytes) +
                                   " etw_status=" + std::to_string(network ? network->status() : 0) +
-                                  " etw_lost=" + std::to_string(network ? network->lost() : 0) + "\n") << std::flush;
+                                  " etw_lost=" + std::to_string(cumulative.discarded + cumulative.events.value_or(0) +
+                                                                cumulative.buffers.value_or(0)) + "\n") << std::flush;
                 }
                 previous_error.clear();
             } catch (const std::exception& error) {
+                previous_complete = false;
                 if (previous_error != error.what()) {
                     std::cerr << "Collection: " << error.what() << '\n';
                     previous_error = error.what();
                 }
             }
             std::this_thread::sleep_until(next);
+        }
+        try {
+            coverage.flush();
+        } catch (const std::exception& error) {
+            std::cerr << "Capture status: " << error.what() << '\n';
         }
         running.store(false);
         sender.join();

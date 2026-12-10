@@ -7,9 +7,11 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -30,7 +32,7 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set DEMO_TEST_DATABASE_URL to a PostgreSQL database where the test can create an isolated schema")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	admin, err := pgxpool.New(ctx, dsn)
 	check(t, err)
@@ -654,8 +656,11 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		_, err = store.ingest(ctx, Batch{ID: ulid.Make().String(), Schema: 2, AgentVersion: "tcp-instance-test", Events: []Event{event}}, field)
 		check(t, err)
 		got := readResponse[Record](t, request("GET", "/v1/events/"+event.ID, nil, 200))
-		if got.Score != 45 || got.Status != "review" || len(got.DNSMatches) != 1 || !got.DNSMatches[0].ProcessVerified || got.DNSMatches[0].ID != fields[0].ID {
+		if got.Score != 35 || got.Status != "normal" || len(got.DNSMatches) != 1 || !got.DNSMatches[0].ProcessVerified || got.DNSMatches[0].ID != fields[0].ID {
 			t.Fatalf("process-specific DNS evidence missing from persisted decision: %+v", got)
+		}
+		if got.Inputs.DestinationHistory.State != destinationUnavailable {
+			t.Fatalf("cold-start DNS fixture has no earlier connection history: %+v", got.Inputs)
 		}
 	})
 
@@ -732,6 +737,297 @@ func TestLegacyMigrationAndExportReproduction(t *testing.T) {
 		}
 		if !bytes.Equal(packageBytes, download(packageRun.DownloadURL, packageRun.SHA256)) {
 			t.Fatal("later review rewrote an already exported package")
+		}
+	})
+
+	t.Run("lead pack scopes connection selection and preserves archived evidence", func(t *testing.T) {
+		at := time.Date(2027, 1, 2, 1, 0, 0, 0, time.UTC)
+		peerIP := "203.0.113.19"
+		started := at.Add(-time.Minute)
+		path := `C:\Demo\browser.exe`
+		first := Event{
+			ID: ulid.Make().String(), Host: "lead-host-one", Time: at, PID: 4200, Process: &path, ProcessStartedAt: &started,
+			SourceIP: "192.168.20.10", SourcePort: 51111, DestinationIP: peerIP, DestinationPort: 443,
+			Protocol: "TCP", Source: sourceLive, CaptureMode: captureFull, TCP: &TCPObservation{OpenKind: "connect", Opened: &at},
+		}
+		second := first
+		second.ID, second.Host, second.Time = ulid.Make().String(), "lead-host-two", at.Add(time.Second)
+		second.ProcessStartedAt, second.TCP = nil, &TCPObservation{Snapshot: true}
+		reused := first
+		reused.ID, reused.Time = ulid.Make().String(), at.Add(2*time.Second)
+		restarted := at.Add(time.Second)
+		reused.ProcessStartedAt, reused.TCP = &restarted, &TCPObservation{OpenKind: "connect", Opened: &reused.Time}
+		other := first
+		other.ID, other.DestinationPort = ulid.Make().String(), 8443
+		endBoundary := second
+		endBoundary.ID, endBoundary.Time = ulid.Make().String(), at.Add(time.Hour)
+		request("POST", "/v1/events", Batch{ID: ulid.Make().String(), Schema: 2, AgentVersion: "lead-test", Events: []Event{first, second, reused, other, endBoundary}}, 200)
+
+		filters := map[string]string{
+			"from": at.Format(time.RFC3339), "to": at.Add(time.Hour).Format(time.RFC3339),
+			"capture_mode": "full", "source": "live", "destination_ip": "::ffff:" + peerIP, "destination_port": "443",
+		}
+		query := url.Values{"pagination": {"cursor"}, "limit": {"1"}}
+		for key, value := range filters {
+			query.Set(key, value)
+		}
+		type leadPage struct {
+			Events []Record `json:"events"`
+			Cursor string   `json:"next_cursor"`
+		}
+		firstPage := readResponse[leadPage](t, request("GET", "/v1/events?"+query.Encode(), nil, 200))
+		if len(firstPage.Events) != 1 || firstPage.Events[0].ID != reused.ID || firstPage.Cursor == "" {
+			t.Fatalf("unexpected filtered first page: %+v", firstPage)
+		}
+		counts := readResponse[map[string]int](t, request("GET", "/v1/events/summary?"+query.Encode(), nil, 200))
+		if counts[statusObserved] != 1 || counts["normal"]+counts["review"]+counts["alert"] != 2 {
+			t.Fatalf("summary did not use the destination filters: %v", counts)
+		}
+		query.Set("cursor", firstPage.Cursor)
+		secondPage := readResponse[leadPage](t, request("GET", "/v1/events?"+query.Encode(), nil, 200))
+		if len(secondPage.Events) != 1 || secondPage.Events[0].ID != second.ID || secondPage.Events[0].Status != statusObserved || secondPage.Cursor == "" {
+			t.Fatalf("unexpected filtered second page: %+v", secondPage)
+		}
+		query.Set("cursor", secondPage.Cursor)
+		lastPage := readResponse[leadPage](t, request("GET", "/v1/events?"+query.Encode(), nil, 200))
+		if len(lastPage.Events) != 1 || lastPage.Events[0].ID != first.ID || lastPage.Cursor != "" {
+			t.Fatalf("unexpected filtered last page: %+v", lastPage)
+		}
+		query.Set("destination_port", "8443")
+		request("GET", "/v1/events?"+query.Encode(), nil, 400)
+		request("GET", "/v1/events?destination_ip=bad", nil, 400)
+		request("GET", "/v1/events?destination_port=65536", nil, 400)
+
+		selection := leadPackSelection{EventIDs: []string{first.ID, other.ID}, Filters: filters, Clue: "核查相同对端"}
+		request("POST", "/v1/lead-packs", selection, 409)
+		selection.EventIDs = []string{endBoundary.ID}
+		request("POST", "/v1/lead-packs", selection, 409)
+		selection.EventIDs = []string{reused.ID, first.ID, second.ID}
+		review := readResponse[EventReview](t, request("PUT", "/v1/events/"+first.ID+"/review", map[string]any{"verdict": "uncertain", "note": "等待补充记录"}, 200))
+		initial := readResponse[leadPack](t, request("POST", "/v1/lead-packs", selection, 201))
+		initialBytes := download(initial.DownloadURL, initial.SHA256)
+		unpack := func(data []byte) leadPackSnapshot {
+			t.Helper()
+			archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+			check(t, err)
+			files := map[string][]byte{}
+			for _, file := range archive.File {
+				reader, err := file.Open()
+				check(t, err)
+				files[file.Name], err = io.ReadAll(reader)
+				check(t, err)
+				check(t, reader.Close())
+			}
+			var manifest struct {
+				PackID string            `json:"pack_id"`
+				Files  map[string]string `json:"files_sha256"`
+			}
+			check(t, json.Unmarshal(files["manifest.json"], &manifest))
+			var snap leadPackSnapshot
+			check(t, json.Unmarshal(files["lead.json"], &snap))
+			if manifest.PackID != snap.Pack.ID || manifest.Files["lead.json"] != digest(files["lead.json"]) ||
+				manifest.Files["summary.txt"] != digest(files["summary.txt"]) || len(files["summary.txt"]) == 0 {
+				t.Fatal("archive manifest or summary is incomplete")
+			}
+			return snap
+		}
+		before := unpack(initialBytes)
+		if before.Schema != 3 || len(before.Events) != 3 || before.Events[0].Record.ID != first.ID || before.Events[1].Record.ID != second.ID || before.Events[2].Record.ID != reused.ID ||
+			before.Events[0].ProcessIdentity != "instance_identified" || before.Events[2].ProcessIdentity != "instance_identified" ||
+			before.Events[0].Record.ProcessStartedAt.Equal(*before.Events[2].Record.ProcessStartedAt) ||
+			before.Events[1].ProcessIdentity != "needs_verification" || !slices.Contains(before.Events[1].Missing, "process_started_at") || len(before.DNSFacts) != 0 {
+			t.Fatalf("unexpected lead snapshot: %+v", before)
+		}
+		if before.Scope.SelectedCount != 3 || before.Scope.CaptureCoverage != "unknown" || !before.Scope.FirstSeen.Equal(at) || !before.Scope.LastSeen.Equal(reused.Time) ||
+			!slices.Contains(before.Scope.EvidenceGaps, "remote_control_authorization") {
+			t.Fatalf("unexpected lead scope: %+v", before.Scope)
+		}
+		if len(before.Sessions) != 2 || before.Sessions[0].Host != first.Host || before.Sessions[0].Count != 2 ||
+			!slices.Equal(before.Sessions[0].EventIDs, []string{first.ID, reused.ID}) || !before.Sessions[0].FirstSeen.Equal(at) || !before.Sessions[0].LastSeen.Equal(reused.Time) ||
+			before.Sessions[1].Host != second.Host || before.Sessions[1].Direction != "unknown" || before.Sessions[1].Count != 1 {
+			t.Fatalf("unexpected sessions: %+v", before.Sessions)
+		}
+		audit := readResponse[struct {
+			Entries []AccessEntry `json:"entries"`
+		}](t, request("GET", "/v1/artifacts/"+initial.ID+"/access", nil, 200))
+		if len(audit.Entries) != 1 || !slices.Contains(audit.Entries[0].Fields["lead.json"], "l1_sessions") || slices.Contains(audit.Entries[0].Fields["lead.json"], "revision") {
+			t.Fatalf("unexpected archived fields: %+v", audit)
+		}
+
+		dns := ContextFact{ID: ulid.Make().String(), Host: first.Host, Time: at.Add(-time.Second), Kind: "dns", PID: first.PID,
+			ProcessStartedAt: &started, DNS: &DNSResult{Name: "late.example.test", Type: 1, Answers: []string{peerIP}}}
+		unrelated := dns
+		unrelated.ID, unrelated.Host = ulid.Make().String(), "lead-other-host"
+		request("POST", "/v1/events", ContextBatch{ID: ulid.Make().String(), Schema: 3, Agent: "lead-test", Events: []ContextFact{dns, unrelated}}, 200)
+
+		end := at.Add(time.Hour)
+		newReport := func(host string, start, finish time.Time, snapshot, tcp, dns string) ContextFact {
+			return ContextFact{ID: ulid.Make().String(), Host: host, Time: finish, Kind: "capture_status", Capture: &CaptureStatus{
+				From: start, Mode: captureFull, TCPSnapshot: snapshot, TCPETW: tcp, DNSETW: dns,
+			}}
+		}
+		startedBefore := newReport(first.Host, at.Add(-2*time.Second), at.Add(time.Second), "collecting", "collecting", "stopped")
+		lost := newReport(first.Host, at.Add(time.Second), at.Add(3*time.Second), "collecting", "collecting", "collecting")
+		lost.Capture.ETWLost, lost.Capture.TCPQueueDropped, lost.Capture.DNSQueueDropped = 3, 2, 1
+		stopped := newReport(first.Host, at.Add(4*time.Second), at.Add(5*time.Second), "partial", "stopped", "stopped")
+		crossesEnd := newReport(first.Host, end.Add(-time.Second), end.Add(time.Second), "collecting", "collecting", "collecting")
+		touchesEnd := newReport(first.Host, end, end.Add(time.Second), "collecting", "collecting", "collecting")
+		otherHost := newReport(unrelated.Host, at, at.Add(time.Second), "collecting", "collecting", "collecting")
+		targeted := newReport(second.Host, at, at.Add(time.Second), "collecting", "stopped", "collecting")
+		targeted.Capture.Mode, targeted.Capture.TargetIP, targeted.Capture.TargetPort = captureTargeted, "::ffff:"+peerIP, 443
+		batch := ContextBatch{ID: ulid.Make().String(), Schema: 3, Agent: "capture-test", Events: []ContextFact{
+			crossesEnd, startedBefore, targeted, stopped, touchesEnd, lost, otherHost,
+		}}
+		inserted := readResponse[BatchResult](t, request("POST", "/v1/events", batch, 200))
+		if inserted.Inserted != len(batch.Events) || inserted.Duplicates != 0 {
+			t.Fatalf("capture reports not all written: %+v", inserted)
+		}
+		retry := readResponse[BatchResult](t, request("POST", "/v1/events", batch, 200))
+		if retry.Inserted != 0 || retry.Duplicates != len(batch.Events) {
+			t.Fatalf("capture report retry was not idempotent: %+v", retry)
+		}
+		bad := newReport(first.Host, at.Add(-61*time.Second), at, "collecting", "collecting", "collecting")
+		request("POST", "/v1/events", ContextBatch{ID: ulid.Make().String(), Schema: 3, Agent: "capture-test", Events: []ContextFact{bad}}, 400)
+		targetedReports, limited, err := readCaptureReports(ctx, pool, second.Host, captureTargeted, peerIP, 443, at, end, 10)
+		check(t, err)
+		if limited || len(targetedReports) != 1 || targetedReports[0].ID != targeted.ID || targetedReports[0].Capture.TargetIP != peerIP {
+			t.Fatalf("missing normalized targeted scope: %+v", targetedReports)
+		}
+		latest, limited, err := readCaptureReports(ctx, pool, first.Host, captureFull, "", 0, at, end, 1)
+		check(t, err)
+		if !limited || len(latest) != 1 || latest[0].ID != crossesEnd.ID {
+			t.Fatalf("bounded report query included boundary or missed newest evidence: %+v", latest)
+		}
+
+		updated := readResponse[EventReview](t, request("PUT", "/v1/events/"+first.ID+"/review", map[string]any{"verdict": "trusted", "note": "已复核演示记录", "previous_revision": review.Revision}, 200))
+		newPack := readResponse[leadPack](t, request("POST", "/v1/lead-packs/"+initial.ID+"/refresh", struct{}{}, 201))
+		after := unpack(download(newPack.DownloadURL, newPack.SHA256))
+		if newPack.PreviousID == nil || *newPack.PreviousID != initial.ID ||
+			len(after.Events[0].DNS) != 1 || !after.Events[0].DNS[0].ProcessVerified || len(after.Events[0].Record.DNSMatches) != 0 ||
+			after.Events[0].Domain != dns.DNS.Name || len(after.Events[1].DNS) != 0 || len(after.Events[2].DNS) != 0 || len(after.DNSFacts) != 1 || after.DNSFacts[0].ID != dns.ID ||
+			after.Scope.CaptureCoverage != "reported" {
+			t.Fatalf("refresh mixed or rewrote evidence: %+v", after)
+		}
+		details := after.Scope.CaptureDetails
+		if details == nil || !details.From.Equal(at) || !details.To.Equal(end) || len(details.Scopes) != 2 {
+			t.Fatalf("unexpected coverage window or scope: %+v", details)
+		}
+		primary, secondary := details.Scopes[0], details.Scopes[1]
+		if primary.Host != first.Host || primary.Mode != captureFull || len(primary.Reports) != 4 || len(primary.Intervals) != 6 ||
+			secondary.Host != second.Host || len(secondary.Reports) != 0 || len(secondary.Intervals) != 1 || secondary.Intervals[0].Evidence != "unreported" {
+			t.Fatalf("coverage from unrelated hosts or modes leaked into the pack: %+v", details.Scopes)
+		}
+		intervals := primary.Intervals
+		if !intervals[0].From.Equal(at) || intervals[0].DNSETW != "stopped" || !intervals[1].ETWLossReported ||
+			!intervals[1].TCPQueueLossReported || !intervals[1].DNSQueueLossReported || intervals[2].Evidence != "unreported" ||
+			!intervals[2].From.Equal(at.Add(3*time.Second)) || !intervals[2].To.Equal(at.Add(4*time.Second)) ||
+			intervals[3].TCPSnapshot != "partial" || intervals[3].TCPETW != "stopped" || !intervals[5].To.Equal(end) {
+			t.Fatalf("incorrect stopped, lost or unknown intervals: %+v", intervals)
+		}
+		if after.Revision == nil || len(after.Revision.Changes) != 1 || !after.Revision.CaptureCoverageChanged {
+			t.Fatalf("missing refresh changes: %+v", after.Revision)
+		}
+		change := after.Revision.Changes[0]
+		if change.EventID != first.ID || !slices.Equal(change.DNSAdded, []string{dns.ID}) || change.Review == nil || *change.Review != (leadReviewChange{Before: review.Revision, After: updated.Revision}) {
+			t.Fatalf("unexpected refresh changes: %+v", change)
+		}
+
+		replacement, conflict := dns, dns
+		replacement.ID, replacement.Time = ulid.Make().String(), at.Add(-time.Millisecond)
+		conflict.ID, conflict.DNS = ulid.Make().String(), &DNSResult{Name: "conflict.example.test", Type: 1, Answers: []string{peerIP}}
+		request("POST", "/v1/events", ContextBatch{ID: ulid.Make().String(), Schema: 3, Agent: "lead-test", Events: []ContextFact{replacement, conflict}}, 200)
+		ambiguous := readResponse[leadPack](t, request("POST", "/v1/lead-packs/"+newPack.ID+"/refresh", struct{}{}, 201))
+		withConflict := unpack(download(ambiguous.DownloadURL, ambiguous.SHA256))
+		if len(withConflict.Events[0].DNS) != 2 || withConflict.Events[0].Domain != "" || withConflict.Revision == nil || len(withConflict.Revision.Changes) != 1 ||
+			!slices.Equal(withConflict.Revision.Changes[0].DNSRemoved, []string{dns.ID}) {
+			t.Fatalf("ambiguous DNS should remain candidates with a recorded removal: %+v", withConflict)
+		}
+		if !bytes.Equal(initialBytes, download(initial.DownloadURL, initial.SHA256)) {
+			t.Fatal("generating a new version changed the original download")
+		}
+		history := readResponse[struct{ Packs []leadPack }](t, request("GET", "/v1/lead-packs", nil, 200))
+		if len(history.Packs) != 3 || history.Packs[0].ID != ambiguous.ID || history.Packs[1].ID != newPack.ID || history.Packs[2].ID != initial.ID {
+			t.Fatalf("lead pack history missing a version: %+v", history)
+		}
+
+		legacyPack := before.Pack
+		legacyPack.ID = ulid.Make().String()
+		legacyEvents := make([]map[string]any, 0, len(before.Events))
+		for _, event := range before.Events {
+			legacyEvents = append(legacyEvents, map[string]any{"record": event.Record, "dns_candidates_at_export": event.DNS})
+		}
+		legacyLead, err := json.Marshal(map[string]any{
+			"schema_ver": 1, "use": "local_demo", "coverage": "终端实际覆盖未知", "pack": legacyPack,
+			"events": legacyEvents, "dns_observations": before.DNSFacts,
+		})
+		check(t, err)
+		oldPack, err := archiveLeadPack(legacyPack.ID, legacyLead, []byte("旧版线索包"))
+		check(t, err)
+		_, err = store.saveArtifact(ctx, oldPack)
+		check(t, err)
+		_, err = pool.Exec(ctx, `INSERT INTO lead_packs (pack_id, created_at, selection) VALUES ($1, $2, $3)`,
+			legacyPack.ID, legacyPack.CreatedAt, legacyPack.Selection)
+		check(t, err)
+		legacyURL := "/v1/lead-packs/" + legacyPack.ID + "/download"
+		migrated := readResponse[leadPack](t, request("POST", "/v1/lead-packs/"+legacyPack.ID+"/refresh", struct{}{}, 201))
+		migratedSnapshot := unpack(download(migrated.DownloadURL, migrated.SHA256))
+		if migratedSnapshot.Schema != 3 || migrated.PreviousID == nil || *migrated.PreviousID != legacyPack.ID ||
+			!bytes.Equal(oldPack.Content, download(legacyURL, oldPack.SHA256)) {
+			t.Fatalf("refresh from v1 did not preserve its download: %+v", migrated)
+		}
+		legacyAudit := readResponse[struct {
+			Entries []AccessEntry `json:"entries"`
+		}](t, request("GET", "/v1/artifacts/"+legacyPack.ID+"/access", nil, 200))
+		if fields := legacyAudit.Entries[0].Fields["lead.json"]; !slices.Contains(fields, "coverage") || slices.Contains(fields, "l1_sessions") {
+			t.Fatalf("v1 audit should list its own fields: %v", fields)
+		}
+	})
+
+	t.Run("field novelty uses earlier connection times within its frozen window", func(t *testing.T) {
+		field, err := loadRules("../rules/field.yaml")
+		check(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		at := time.Date(2027, 2, 1, 12, 0, 0, 0, time.UTC)
+		const peer = "203.0.113.50"
+		insert := func(opened, observed time.Time, ip string) Record {
+			t.Helper()
+			e := Event{ID: ulid.Make().String(), Host: "field-novelty-host", Time: observed, PID: 4001,
+				SourceIP: "192.168.30.2", SourcePort: 59000, DestinationIP: ip, DestinationPort: 8443,
+				Protocol: "TCP", Source: sourceLive, CaptureMode: captureFull, TCP: &TCPObservation{OpenKind: "connect", Opened: &opened}}
+			batch := Batch{ID: ulid.Make().String(), Schema: 2, AgentVersion: "field-test", Events: []Event{e}}
+			check(t, batch.validate())
+			_, err := store.ingest(ctx, batch, field)
+			check(t, err)
+			rec, err := store.event(ctx, e.ID)
+			check(t, err)
+			return rec
+		}
+		outside := at.Add(-time.Duration(field.FirstSeenHours+1) * time.Hour)
+		insert(outside, outside, peer)
+		future := at.Add(time.Hour)
+		cold := insert(future, future, peer)
+		if cold.Inputs.DestinationHistory.State != destinationUnavailable || cold.Score != 15 ||
+			!strings.Contains(cold.RuleNotes["R-06"], "首次观测未知") {
+			t.Fatalf("outside-window history counted: %+v", cold)
+		}
+		prior := at.Add(-time.Hour)
+		insert(prior, at.Add(time.Minute), "203.0.113.51")
+		first := insert(at, at, peer)
+		if h := first.Inputs.DestinationHistory; h.State != destinationNew || !h.To.Equal(at) || first.Score != 15 ||
+			!slices.ContainsFunc(first.Hits, func(hit RuleHit) bool { return hit.ID == "R-06" && hit.Score == 0 }) {
+			t.Fatalf("a later or outside-window connection affected novelty: %+v", first)
+		}
+		next := at.Add(time.Second)
+		seen := insert(next, next, peer)
+		if seen.Inputs.DestinationHistory.State != destinationSeen ||
+			slices.ContainsFunc(seen.Hits, func(hit RuleHit) bool { return hit.ID == "R-06" }) {
+			t.Fatalf("known destination scored as new: %+v", seen)
+		}
+		report, err := runBacktest(backtestSnapshot{Schema: 1, Records: []Record{cold, first, seen}}, field, field)
+		check(t, err)
+		if report.BaselineVerified != 3 || report.BaselineDifferences != 0 {
+			t.Fatalf("frozen history failed to reproduce the field assessments: %+v", report)
 		}
 	})
 }

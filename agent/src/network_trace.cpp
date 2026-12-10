@@ -81,6 +81,7 @@ struct NetworkTrace::Session {
     TRACEHANDLE controller = 0, consumer = INVALID_PROCESSTRACE_HANDLE;
     std::atomic<ULONG> error{0};
     ULONG dns_error = ERROR_NOT_SUPPORTED;
+    std::atomic<ULONG> consumer_error{0};
     std::atomic<std::uint64_t> dropped{0};
     std::wstring name;
     std::thread worker;
@@ -246,7 +247,7 @@ struct NetworkTrace::Session {
         if ((include_tcp && !error) || (include_dns && !dns_error))
             worker = std::thread([this] {
                 const auto code = ProcessTrace(&consumer, 1, nullptr, nullptr);
-                error = code ? code : ERROR_OPERATION_ABORTED;
+                consumer_error = code ? code : ERROR_OPERATION_ABORTED;
             });
     }
     ~Session() {
@@ -265,24 +266,33 @@ NetworkTrace::NetworkTrace(const std::filesystem::path &queue, bool tcp, bool dn
     session_->start(queue, tcp, dns);
 }
 NetworkTrace::~NetworkTrace() = default;
-unsigned NetworkTrace::dns_status() const { return session_->dns_error; }
+unsigned NetworkTrace::dns_status() const {
+    return session_->dns_error ? session_->dns_error : session_->consumer_error.load();
+}
 std::vector<nlohmann::json> NetworkTrace::drain_dns() {
     std::lock_guard<std::mutex> guard(session_->lock);
     std::vector<nlohmann::json> out;
     out.swap(session_->dns);
     return out;
 }
-unsigned NetworkTrace::status() const { return session_->error.load(); }
+unsigned NetworkTrace::status() const {
+    const auto error = session_->error.load();
+    return error ? error : session_->consumer_error.load();
+}
 std::vector<NetworkNotice> NetworkTrace::drain() {
     std::vector<NetworkNotice> result;
     std::lock_guard<std::mutex> guard(session_->lock);
     result.swap(session_->notices);
     return result;
 }
-std::uint64_t NetworkTrace::lost() {
+TraceLossCounters NetworkTrace::loss_counters() {
     Properties p;
+    TraceLossCounters counters;
+    counters.discarded = session_->dropped.load();
     if (session_->controller &&
-        ControlTraceW(session_->controller, nullptr, &p.props, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS)
-        return session_->dropped.load() + p.props.EventsLost + p.props.RealTimeBuffersLost;
-    return session_->dropped.load();
+        ControlTraceW(session_->controller, nullptr, &p.props, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
+        counters.events = p.props.EventsLost;
+        counters.buffers = p.props.RealTimeBuffersLost;
+    }
+    return counters;
 }

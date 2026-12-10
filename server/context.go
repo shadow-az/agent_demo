@@ -15,15 +15,16 @@ import (
 )
 
 type ContextFact struct {
-	ID               string       `json:"event_id"`
-	Host             string       `json:"host_id"`
-	Time             time.Time    `json:"ts_utc"`
-	Kind             string       `json:"kind"`
-	PID              uint32       `json:"pid,omitempty"`
-	ProcessStartedAt *time.Time   `json:"process_started_at,omitempty"`
-	DNS              *DNSResult   `json:"dns,omitempty"`
-	UDP              *UDPEndpoint `json:"udp,omitempty"`
-	Asset            *AssetItem   `json:"asset,omitempty"`
+	ID               string         `json:"event_id"`
+	Host             string         `json:"host_id"`
+	Time             time.Time      `json:"ts_utc"`
+	Kind             string         `json:"kind"`
+	PID              uint32         `json:"pid,omitempty"`
+	ProcessStartedAt *time.Time     `json:"process_started_at,omitempty"`
+	DNS              *DNSResult     `json:"dns,omitempty"`
+	UDP              *UDPEndpoint   `json:"udp,omitempty"`
+	Asset            *AssetItem     `json:"asset,omitempty"`
+	Capture          *CaptureStatus `json:"capture_status,omitempty"`
 }
 type DNSResult struct {
 	Name    string   `json:"name"`
@@ -75,7 +76,8 @@ func (b *ContextBatch) validate() error {
 	}
 	for i, e := range b.Events {
 		_, off := e.Time.Zone()
-		valid := validID(e.ID) && validHost(e.Host) && !e.Time.IsZero() && off == 0
+		valid := validID(e.ID) && validHost(e.Host) && !e.Time.IsZero() && off == 0 &&
+			(e.Capture == nil || e.Kind == "capture_status")
 		if e.ProcessStartedAt != nil {
 			valid = valid && e.Kind == "dns" && e.PID != 0 && validProcessStart(e.ProcessStartedAt, e.Time)
 		}
@@ -111,6 +113,9 @@ func (b *ContextBatch) validate() error {
 					}
 				}
 			}
+		case "capture_status":
+			valid = valid && e.PID == 0 && e.DNS == nil && e.UDP == nil && e.Asset == nil &&
+				e.Capture != nil && e.Capture.validate(e.Time)
 		default:
 			valid = false
 		}

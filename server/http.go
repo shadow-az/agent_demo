@@ -10,6 +10,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,7 +33,8 @@ func (a API) routes(consoleDir string) *http.ServeMux {
 			apiError(w, http.StatusServiceUnavailable, "数据库尚未就绪")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "capture_modes": []string{captureTargeted, captureFull}, "event_cursor": true, "tcp_lifecycle": true, "context_schema": 3})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rule_version": a.rules.Version,
+			"capture_modes": []string{captureTargeted, captureFull}, "event_cursor": true, "tcp_lifecycle": true, "context_schema": 3})
 	})
 	mux.HandleFunc("POST /v1/events", a.ingest)
 	mux.HandleFunc("GET /v1/context", a.contextList)
@@ -47,6 +49,12 @@ func (a API) routes(consoleDir string) *http.ServeMux {
 	mux.HandleFunc("POST /v1/events/{id}/evidence", a.evidence)
 	mux.HandleFunc("GET /v1/evidence/{id}/download", func(w http.ResponseWriter, r *http.Request) {
 		a.download(w, r, "evidence", "application/zip")
+	})
+	mux.HandleFunc("POST /v1/lead-packs", a.createLeadPack)
+	mux.HandleFunc("GET /v1/lead-packs", a.listLeadPacks)
+	mux.HandleFunc("POST /v1/lead-packs/{id}/refresh", a.refreshLeadPack)
+	mux.HandleFunc("GET /v1/lead-packs/{id}/download", func(w http.ResponseWriter, r *http.Request) {
+		a.download(w, r, leadPackKind, "application/zip")
 	})
 	mux.HandleFunc("POST /v1/reports", a.report)
 	mux.HandleFunc("GET /v1/reports/{id}/download", func(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +150,20 @@ func readFilter(params url.Values) (Filter, error) {
 	filter.EventID = params.Get("event_id")
 	if filter.EventID != "" && !validID(filter.EventID) {
 		return filter, errors.New("事件 ID 无效")
+	}
+	if value := params.Get("destination_ip"); value != "" {
+		ip, err := netip.ParseAddr(value)
+		if err != nil || ip.Zone() != "" {
+			return filter, errors.New("对端 IP 无效")
+		}
+		filter.DestinationIP = ip.Unmap().String()
+	}
+	if value := params.Get("destination_port"); value != "" {
+		port, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || port == 0 {
+			return filter, errors.New("对端端口必须为 1 至 65535")
+		}
+		filter.DestinationPort = int32(port)
 	}
 	switch params.Get("view") {
 	case "":

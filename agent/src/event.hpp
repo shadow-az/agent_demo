@@ -15,4 +15,5 @@ struct CollectionStats {
     std::size_t written = 0;
     std::size_t queue_full = 0;
     std::uintmax_t queue_bytes = 0;
+    std::size_t dns_queue_dropped = 0;
 };

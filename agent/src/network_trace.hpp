@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 
 struct NetworkNotice {
     Connection socket;
@@ -13,6 +14,12 @@ struct NetworkNotice {
     bool accepting() const { return id == 15 || id == 31; }
 };
 
+struct TraceLossCounters {
+    std::uint64_t discarded = 0;
+    std::optional<std::uint64_t> events;
+    std::optional<std::uint64_t> buffers;
+};
+
 class NetworkTrace {
   public:
     NetworkTrace(const std::filesystem::path &locked_queue, bool tcp, bool dns);
@@ -21,7 +28,7 @@ class NetworkTrace {
     unsigned status() const;
     unsigned dns_status() const;
     std::vector<nlohmann::json> drain_dns();
-    std::uint64_t lost();
+    TraceLossCounters loss_counters();
 
   private:
     struct Session;

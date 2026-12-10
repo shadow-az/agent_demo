@@ -55,6 +55,10 @@ func logAccess(ctx context.Context, db queries, artifact Artifact, action, opera
 		fields, err = evidenceFields(artifact.Content)
 	} else if artifact.Kind == riskLibraryKind {
 		fields = map[string][]string{"json": {"schema_ver", "library_id", "generated_at", "samples", "samples.match", "samples.review", "samples.record"}}
+	} else if artifact.Kind == leadPackKind {
+		var lead map[string]json.RawMessage
+		err = decodeLeadArchive(artifact.Content, &lead)
+		fields = map[string][]string{"lead.json": slices.Sorted(maps.Keys(lead))}
 	} else {
 		err = db.QueryRow(ctx, `SELECT COALESCE((SELECT fields FROM export_runs WHERE export_id=$1), '{}'::jsonb)`, artifact.ID).Scan(&fields)
 	}

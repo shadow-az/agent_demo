@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <algorithm>
 #include <system_error>
 
 using Json = nlohmann::json;
@@ -79,9 +80,12 @@ CollectionStats spool_context(std::vector<Json> &rows, const std::string &host, 
         const auto id = ulid(Clock::now());
         Json b{{"batch_id", id}, {"schema_ver", 3}, {"agent_ver", "outbound-demo/context-1"}, {"events", events}};
         const auto body = b.dump();
-        if (stats.queue_bytes >= queue_limit || body.size() > queue_limit - stats.queue_bytes)
+        if (stats.queue_bytes >= queue_limit || body.size() > queue_limit - stats.queue_bytes) {
             stats.queue_full += events.size();
-        else {
+            stats.dns_queue_dropped += std::count_if(events.begin(), events.end(), [](const Json& event) {
+                return event.at("kind") == "dns";
+            });
+        } else {
             save_batch(queue, id, body);
             stats.queue_bytes += body.size();
             stats.written += events.size();

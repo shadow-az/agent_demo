@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (a API) readReviewRequest(w http.ResponseWriter, r *http.Request, body any) bool {
+func (a API) readOperatorJSON(w http.ResponseWriter, r *http.Request, body any) bool {
 	if a.operator == "" {
 		apiError(w, http.StatusServiceUnavailable, "无法识别网关运行账户")
 		return false
@@ -37,7 +37,7 @@ func (a API) reviewEvent(w http.ResponseWriter, r *http.Request) {
 		Note             string `json:"note"`
 		PreviousRevision int64  `json:"previous_revision"`
 	}
-	if !a.readReviewRequest(w, r, &request) {
+	if !a.readOperatorJSON(w, r, &request) {
 		return
 	}
 	request.Note = strings.TrimSpace(request.Note)
@@ -60,7 +60,7 @@ func (a API) reviewEvent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a API) riskLibraryExport(w http.ResponseWriter, r *http.Request) {
-	if !a.readReviewRequest(w, r, new(struct{})) {
+	if !a.readOperatorJSON(w, r, new(struct{})) {
 		return
 	}
 	library, err := a.store.exportRiskLibrary(r.Context(), a.operator)

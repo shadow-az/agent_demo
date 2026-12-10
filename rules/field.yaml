@@ -1,8 +1,22 @@
-version: field-evidence-1
+version: field-evidence-2
 scoring_profile: evidence
+first_seen_window_hours: 168
 warninglist_paths:
   - warninglists/public-dns-v4.json
   - warninglists/public-dns-v6.json
+  - warninglists/cloudflare-cidr.json
+  - warninglists/fastly-cidr.json
+remote_tool_references:
+  - name: AnyDesk
+    executables: [anydesk.exe]
+    dns_patterns: ['*.net.anydesk.com']
+    source: https://lolrmm.io/api/tools/anydesk.json
+    source_updated: '2026-10-11'
+  - name: TeamViewer
+    executables: [teamviewer.exe, teamviewer_service.exe, teamviewer_desktop.exe]
+    dns_patterns: [client.teamviewer.com, router15.teamviewer.com, taf.teamviewer.com]
+    source: https://lolrmm.io/api/tools/teamviewer.json
+    source_updated: '2025-12-14'
 common_ports: [53, 80, 123, 443]
 remote_control_ports: [3389, 5900]
 remote_control_processes: [mstsc.exe, anydesk.exe, teamviewer.exe]
@@ -27,4 +41,4 @@ rules:
   r03: {name: 云盘与网盘, score: 25}
   r04: {name: 远程控制, score: 35}
   r05: {name: 同一进程实例的 DNS 异常, score: 35}
-  r06: {name: 新目的地址, score: 10}
+  r06: {name: 历史窗口内新目的端点, score: 10}

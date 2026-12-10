@@ -35,25 +35,26 @@ const (
 )
 
 type Event struct {
-	dnsMatches       []DNSAssociation
-	dnsRisk          string
-	policyTime       time.Time
-	ID               string          `json:"event_id"`
-	Host             string          `json:"host_id"`
-	Time             time.Time       `json:"ts_utc"`
-	PID              uint32          `json:"pid"`
-	Process          *string         `json:"process_path"`
-	ProcessStartedAt *time.Time      `json:"process_started_at,omitempty"`
-	SourceIP         string          `json:"src_ip"`
-	SourcePort       uint16          `json:"src_port"`
-	DestinationIP    string          `json:"dst_ip"`
-	DestinationPort  uint16          `json:"dst_port"`
-	Protocol         string          `json:"protocol"`
-	Source           string          `json:"source"`
-	CaptureMode      string          `json:"capture_mode,omitempty"`
-	SourceScope      uint32          `json:"src_scope_id,omitempty"`
-	DestinationScope uint32          `json:"dst_scope_id,omitempty"`
-	TCP              *TCPObservation `json:"tcp,omitempty"`
+	dnsMatches         []DNSAssociation
+	dnsRisk            string
+	policyTime         time.Time
+	destinationHistory *DestinationHistory
+	ID                 string          `json:"event_id"`
+	Host               string          `json:"host_id"`
+	Time               time.Time       `json:"ts_utc"`
+	PID                uint32          `json:"pid"`
+	Process            *string         `json:"process_path"`
+	ProcessStartedAt   *time.Time      `json:"process_started_at,omitempty"`
+	SourceIP           string          `json:"src_ip"`
+	SourcePort         uint16          `json:"src_port"`
+	DestinationIP      string          `json:"dst_ip"`
+	DestinationPort    uint16          `json:"dst_port"`
+	Protocol           string          `json:"protocol"`
+	Source             string          `json:"source"`
+	CaptureMode        string          `json:"capture_mode,omitempty"`
+	SourceScope        uint32          `json:"src_scope_id,omitempty"`
+	DestinationScope   uint32          `json:"dst_scope_id,omitempty"`
+	TCP                *TCPObservation `json:"tcp,omitempty"`
 }
 
 type TCPObservation struct {
@@ -112,6 +113,8 @@ type Decision struct {
 	Policy          *PolicyMatch       `json:"policy_match,omitempty"`
 	Inputs          *AssessmentInputs  `json:"assessment_inputs,omitempty"`
 	Warninglists    []WarninglistMatch `json:"warninglist_matches,omitempty"`
+	RemoteTools     []RemoteToolMatch  `json:"remote_tool_matches,omitempty"`
+	RuleNotes       map[string]string  `json:"rule_notes,omitempty"`
 	EnabledRules    []string           `json:"enabled_rules,omitempty"`
 	Hits            []RuleHit          `json:"hits"`
 	Score           int                `json:"score"`
@@ -120,9 +123,10 @@ type Decision struct {
 }
 
 type AssessmentInputs struct {
-	DestinationSeen bool      `json:"destination_seen"`
-	HostDNSRisk     string    `json:"host_dns_risk,omitempty"`
-	PolicyTime      time.Time `json:"policy_time,omitempty"`
+	DestinationSeen    bool                `json:"destination_seen"`
+	HostDNSRisk        string              `json:"host_dns_risk,omitempty"`
+	PolicyTime         time.Time           `json:"policy_time,omitempty"`
+	DestinationHistory *DestinationHistory `json:"destination_history,omitempty"`
 }
 
 func (e Event) fullAssessmentExclusion() string {
@@ -178,7 +182,9 @@ type ruleDefinition struct {
 type RuleSet struct {
 	Version           string                    `yaml:"version"`
 	ScoringProfile    string                    `yaml:"scoring_profile"`
+	FirstSeenHours    int                       `yaml:"first_seen_window_hours"`
 	WarninglistPaths  []string                  `yaml:"warninglist_paths"`
+	RemoteToolRefs    []remoteToolReference     `yaml:"remote_tool_references"`
 	CommonPorts       []uint16                  `yaml:"common_ports"`
 	RemotePorts       []uint16                  `yaml:"remote_control_ports"`
 	RemoteProcesses   []string                  `yaml:"remote_control_processes"`
@@ -392,9 +398,17 @@ func loadRules(path string) (*RuleSet, error) {
 	if rules.ScoringProfile != "" && rules.ScoringProfile != "evidence" {
 		return nil, fmt.Errorf("未知评分方式 %q", rules.ScoringProfile)
 	}
+	if rules.FirstSeenHours < 0 || rules.FirstSeenHours > 180*24 {
+		return nil, errors.New("首次观测窗口须为 0 至 4320 小时")
+	}
 	rules.warninglists, err = loadWarninglists(path, rules.WarninglistPaths)
 	if err != nil {
 		return nil, fmt.Errorf("读取误报参考列表: %w", err)
+	}
+	for i := range rules.RemoteToolRefs {
+		if err := rules.RemoteToolRefs[i].normalize(); err != nil {
+			return nil, fmt.Errorf("远控工具参考: %w", err)
+		}
 	}
 	for key, rule := range rules.Rules {
 		if !slices.ContainsFunc(ruleChecks, func(check ruleCheck) bool { return check.key == key }) {
@@ -502,7 +516,15 @@ var ruleChecks = []ruleCheck{
 		return slices.Contains(r.RemoteProcesses, name) || slices.Contains(r.RemotePaths, processPath(*e.Process))
 	}},
 	{"r05", "R-05", func(_ *RuleSet, e Event, _, _ bool) bool { return e.dnsRisk != "" }},
-	{"r06", "R-06", func(_ *RuleSet, _ Event, known, seen bool) bool { return !known && !seen }},
+	{"r06", "R-06", func(r *RuleSet, e Event, known, seen bool) bool {
+		if known {
+			return false
+		}
+		if r.FirstSeenHours > 0 {
+			return r.destinationHistoryState(e) == destinationNew
+		}
+		return !seen
+	}},
 }
 
 func (r *RuleSet) evaluate(event Event, seen bool) Decision {
@@ -514,11 +536,19 @@ func (r *RuleSet) evaluate(event Event, seen bool) Decision {
 		if event.policyTime.IsZero() {
 			event.policyTime = time.Now().UTC()
 		}
-		decision.Inputs = &AssessmentInputs{DestinationSeen: seen, HostDNSRisk: event.dnsRisk, PolicyTime: event.policyTime}
+		decision.Inputs = &AssessmentInputs{DestinationSeen: seen, HostDNSRisk: event.dnsRisk, PolicyTime: event.policyTime,
+			DestinationHistory: event.destinationHistory}
 		decision.Warninglists = r.warninglistMatches(destination.Addr())
+		decision.RemoteTools = r.remoteToolMatches(event)
 	}
 	if r.ScoringProfile == "evidence" {
 		event.dnsRisk = linkedDNSRisk(event.dnsMatches)
+		if _, enabled := r.Rules["r05"]; enabled && event.dnsRisk == "" {
+			decision.addRuleNote("R-05", missingDNSReason(event.dnsMatches))
+		}
+	}
+	if _, enabled := r.Rules["r06"]; enabled && r.FirstSeenHours > 0 {
+		decision.addRuleNote("R-06", r.destinationHistoryReason(event, known))
 	}
 	rarityIndex := -1
 	for _, check := range ruleChecks {
@@ -570,6 +600,13 @@ func (r *RuleSet) evaluate(event Event, seen bool) Decision {
 	}
 	decision.Status = statusForScore(decision.Score)
 	return decision
+}
+
+func (d *Decision) addRuleNote(id, reason string) {
+	if d.RuleNotes == nil {
+		d.RuleNotes = map[string]string{}
+	}
+	d.RuleNotes[id] = reason
 }
 
 func statusForScore(score int) string {

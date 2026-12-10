@@ -83,6 +83,19 @@ func linkedDNSRisk(matches []DNSAssociation) string {
 	return ""
 }
 
+func missingDNSReason(matches []DNSAssociation) string {
+	switch {
+	case len(matches) == 0:
+		return "连接前的关联窗口内没有匹配对端的 DNS 记录"
+	case len(matches) > 1:
+		return "有多个 DNS 候选域名，目标域名无法唯一确认"
+	case !matches[0].ProcessVerified:
+		return "匹配到 DNS 候选，缺少同一进程实例的核验依据"
+	default:
+		return "已核验同一进程实例的唯一候选域名，未命中子域异常特征"
+	}
+}
+
 // Freeze the assessment from the two complete UTC hours before the TCP event.
 func assessDNSRisk(ctx context.Context, db queries, event Event, doh map[netip.AddrPort]bool) (string, error) {
 	if event.Source != "live" {

@@ -47,7 +47,7 @@ func main() {
 func serve(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", defaultListen, "本机监听地址")
-	rulesPath := flags.String("rules", "rules/demo.yaml", "规则 YAML 路径")
+	rulesPath := flags.String("rules", "rules/field.yaml", "规则 YAML 路径")
 	console := flags.String("console", "console/dist", "控制台构建目录")
 	if err := flags.Parse(args); err != nil {
 		return err

@@ -12,7 +12,7 @@ FetchContent_Declare(nlohmann_json
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)
 
-add_executable(outbound-agent src/main.cpp src/capture.cpp src/uploader.cpp src/identity.cpp src/checkpoint.cpp src/network_trace.cpp src/event.cpp src/full_capture.cpp src/context_capture.cpp)
+add_executable(outbound-agent src/main.cpp src/capture.cpp src/uploader.cpp src/identity.cpp src/checkpoint.cpp src/network_trace.cpp src/event.cpp src/full_capture.cpp src/context_capture.cpp src/capture_status.cpp)
 target_compile_features(outbound-agent PRIVATE cxx_std_17)
 target_compile_definitions(outbound-agent PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_link_libraries(outbound-agent PRIVATE nlohmann_json::nlohmann_json iphlpapi ws2_32 winhttp bcrypt advapi32 tdh)

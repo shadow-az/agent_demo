@@ -6,6 +6,7 @@ import {
   Grid, House, Minus, Monitor, Refresh, Search, User, Warning,
 } from '@element-plus/icons-vue'
 import ContextTable from './ContextTable.vue'
+import LeadPackDialog from './LeadPackDialog.vue'
 
 const sources = [
   { value: '', label: '全部来源' },
@@ -87,6 +88,8 @@ const counts = ref(null)
 const source = ref('')
 const captureMode = ref(!fullView && urlParams.get('mode') === 'full' ? 'full' : '')
 const eventID = ref(!fullView ? (urlParams.get('event_id') ?? '') : '')
+const destinationIP = ref('')
+const destinationPort = ref('')
 const status = ref('')
 const host = ref('')
 const today = new Date()
@@ -111,6 +114,11 @@ const detailBusy = ref(false)
 const detailError = ref('')
 const evidence = ref(null)
 const evidenceBusy = ref(false)
+const leadOpen = ref(false)
+const leadLookup = ref(false)
+const leadRows = ref([])
+const leadFilters = ref({})
+const leadIDs = computed(() => new Set(leadRows.value.map(row => row.event_id)))
 const reviewLabels = { risk: '确认有风险', trusted: '确认可信', uncertain: '证据不足' }
 const policyLabels = { allowlist: '白名单', denylist: '黑名单', risk_library: '风险样本库' }
 const reviewEditor = ref(false)
@@ -167,7 +175,8 @@ function dayBoundary(value, offset, basis) {
 
 function queryParams() {
   const query = new URLSearchParams()
-  const { host: hostID, from, to, dateBasis: basis, pid: processId, keyword: term, eventID: id } = applied.value
+  const { host: hostID, from, to, dateBasis: basis, pid: processId, keyword: term, eventID: id,
+    destinationIP: peerIP, destinationPort: peerPort } = applied.value
   if (hostID) query.set('host_id', hostID)
   if (from) query.set('from', dayBoundary(from, 0, basis))
   if (to) query.set('to', dayBoundary(to, 1, basis))
@@ -178,6 +187,8 @@ function queryParams() {
     if (contextGroup.value) query.set(activeKind.value === 'asset' ? 'asset_category' : 'group', contextGroup.value)
   } else {
     query.set('pagination', 'cursor')
+    if (peerIP) query.set('destination_ip', peerIP)
+    if (peerPort) query.set('destination_port', peerPort)
     if (fullView) query.set('capture_mode', 'full')
     else {
       query.set('view', 'risk')
@@ -235,6 +246,7 @@ function refreshFirstPage() {
   pageCursors = ['']
   nextCursor = ''
   hasMore.value = false
+  leadRows.value = []
   events.value = []
   refresh()
 }
@@ -244,6 +256,7 @@ function applyFilters() {
     host: host.value.trim(), from: fromDate.value, to: toDate.value, dateBasis: dateBasis.value,
     pid: pid.value.trim(), keyword: keyword.value.trim(),
     eventID: eventID.value.trim().toUpperCase(),
+    destinationIP: destinationIP.value.trim(), destinationPort: destinationPort.value.trim(),
   }
   refreshFirstPage()
 }
@@ -415,6 +428,30 @@ async function createEvidence() {
   } finally {
     evidenceBusy.value = false
   }
+}
+
+function toggleLeadRow(row) {
+  if (leadIDs.value.has(row.event_id)) {
+    leadRows.value = leadRows.value.filter(item => item.event_id !== row.event_id)
+  } else if (leadRows.value.length < 50) {
+    leadRows.value = [...leadRows.value, row]
+  } else {
+    ElMessage.warning('一个线索包最多选择 50 条连接')
+  }
+}
+
+function openLeadPacks() {
+  const query = queryParams()
+  query.delete('pagination')
+  if (status.value) query.set('status', status.value)
+  leadFilters.value = Object.fromEntries(query)
+  leadLookup.value = false
+  leadOpen.value = true
+}
+
+function openLeadLookup() {
+  leadLookup.value = true
+  leadOpen.value = true
 }
 
 async function copyHash() {
@@ -633,7 +670,11 @@ onUnmounted(() => {
               <span></span>{{ problem ? '刷新失败' : '自动刷新' }}
             </span>
           </div>
-          <el-button :icon="Refresh" :loading="loading" @click="refresh()">刷新</el-button>
+          <div class="panel-actions">
+            <el-button v-if="!contextView" :icon="Search" @click="openLeadLookup">按线索核查</el-button>
+            <el-button v-if="!contextView" :icon="Document" @click="openLeadPacks">线索包<template v-if="leadRows.length">（{{ leadRows.length }}）</template></el-button>
+            <el-button :icon="Refresh" :loading="loading" @click="refresh()">刷新</el-button>
+          </div>
         </header>
 
         <div v-if="!fullView" class="source-tabs" aria-label="数据来源">
@@ -671,6 +712,12 @@ onUnmounted(() => {
           </label>
           <label v-if="!fullView" class="host-filter">事件 ID
             <el-input v-model="eventID" placeholder="输入完整事件 ID" aria-label="事件 ID" maxlength="26" clearable @clear="applyFilters" />
+          </label>
+          <label v-if="!contextView" class="host-filter">对端 IP
+            <el-input v-model="destinationIP" placeholder="输入 IPv4 或 IPv6" aria-label="对端 IP" maxlength="45" clearable @clear="applyFilters" />
+          </label>
+          <label v-if="!contextView" class="pid-filter">对端端口
+            <el-input v-model="destinationPort" placeholder="输入端口" aria-label="对端端口" inputmode="numeric" maxlength="5" clearable @clear="applyFilters" />
           </label>
           <label v-if="!fullView" class="status-filter">状态
             <el-select v-model="status" :empty-values="[null, undefined]" aria-label="状态" @change="applyFilters">
@@ -733,6 +780,13 @@ onUnmounted(() => {
           :loading="loading" :local-parts="localParts" :short-host="shortHost" @filter-host="filterHost" />
         <template v-else>
         <el-table :data="events" row-key="event_id" class="events-table" @row-click="showEvent">
+          <el-table-column width="42" align="center" class-name="lead-selection">
+            <template #default="{ row }">
+              <span @click.stop>
+                <el-checkbox :model-value="leadIDs.has(row.event_id)" :aria-label="'选择连接 ' + row.event_id" @change="toggleLeadRow(row)" />
+              </span>
+            </template>
+          </el-table-column>
           <el-table-column label="本地时间" width="144">
             <template #default="{ row }">
               <div class="cell-primary"><time :datetime="row.ts_utc">{{ localParts(row.ts_utc)[1] }}</time></div>
@@ -875,12 +929,26 @@ onUnmounted(() => {
           </div>
           <div v-if="detail.warninglist_matches?.length" class="observation-explainer">
             <strong>MISP 对端参考</strong>
-            <p v-for="match in detail.warninglist_matches" :key="match.sha256">{{ match.entry }} · {{ match.name }} · {{ match.version }}</p>
+            <p v-for="match in detail.warninglist_matches" :key="match.sha256">
+              <span v-if="match.category === 'known'">共享基础设施 · </span>{{ match.entry }} · {{ match.name }} · {{ match.version }}
+            </p>
+          </div>
+          <div v-if="detail.remote_tool_matches?.length" class="observation-explainer">
+            <strong>远控工具通信参考</strong>
+            <p v-for="match in detail.remote_tool_matches" :key="match.name + match.dns_event_id">
+              {{ match.name }} · {{ match.executable }} · {{ match.domain }} · 同一进程实例
+              <span class="cell-secondary">LOLRMM · {{ match.source_updated }} · DNS 记录 {{ match.dns_event_id }}</span>
+            </p>
           </div>
           <ul v-if="detail.hits.length" class="rule-list">
             <li v-for="hit in detail.hits" :key="hit.id"><code>{{ hit.id }}</code><span>{{ hit.name }}<small v-if="hit.reason"> · {{ hit.reason }}</small></span><strong>+{{ hit.score }}</strong></li>
           </ul>
           <p v-else class="muted">无命中规则</p>
+          <dl v-if="detail.rule_notes" class="detail-grid rule-notes">
+            <template v-for="(reason, id) in detail.rule_notes" :key="id">
+              <dt>{{ id }} 依据</dt><dd>{{ reason }}</dd>
+            </template>
+          </dl>
           <a v-if="fullView" class="el-button is-link el-button--primary" :href="riskEventLink(detail)">在连接事件中查看</a>
         </section>
         <section v-else class="detail-section">
@@ -917,9 +985,12 @@ onUnmounted(() => {
         </section>
         <section class="detail-section">
           <div class="detail-section-head"><h3>事件证据</h3></div>
-          <el-button v-if="!evidence" type="primary" :icon="Document" :loading="evidenceBusy" :disabled="detailBusy"
-            @click="createEvidence">生成证据包</el-button>
-          <template v-else>
+          <div class="artifact-actions">
+            <el-button :disabled="detailBusy" @click="toggleLeadRow(detail)">{{ leadIDs.has(detail.event_id) ? '移出线索包' : '加入线索包' }}</el-button>
+            <el-button v-if="!evidence" type="primary" :icon="Document" :loading="evidenceBusy" :disabled="detailBusy"
+              @click="createEvidence">生成证据包</el-button>
+          </div>
+          <template v-if="evidence">
             <code class="hash">{{ evidence.sha256 }}</code>
             <div class="artifact-actions">
               <a class="el-button el-button--primary" :href="evidence.download_url">下载证据包</a>
@@ -930,6 +1001,8 @@ onUnmounted(() => {
         </section>
       </article>
     </el-drawer>
+
+    <LeadPackDialog v-model="leadOpen" :lookup="leadLookup" :rows="leadRows" :filters="leadFilters" :request="api" @created="leadRows = []" />
 
     <el-dialog v-model="exportOpen" :title="exportMode === 'report' ? '导出季度报告' : '导出终端外联风险 CSV'" width="min(92vw, 450px)">
       <form class="report-form" @submit.prevent="createExport">
